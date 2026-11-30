@@ -12,6 +12,7 @@ from std_msgs.msg import String, Bool
 from moveit.planning import MoveItPy
 from moveit.core.robot_state import RobotState
 from geometry_msgs.msg import PoseStamped, Pose
+from geometry_msgs.msg import PointStamped
 from moveit_msgs.msg import Constraints, PositionConstraint, CollisionObject
 from shape_msgs.msg import SolidPrimitive
 from my_first_pkg import kit_moveit_config
