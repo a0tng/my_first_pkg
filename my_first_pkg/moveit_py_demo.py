@@ -240,16 +240,19 @@ def approach1_pose(ctx):
 
 def approach1_position(ctx):
     """4 위치만 목표 (반지름 5 mm 구). 손목 각은 IK가 정한다."""
-    robot, arm, ee = ctx['robot'], ctx['arm'], ctx['approach1_ee']
+    robot, arm = ctx['robot'], ctx['arm']
+    target = ctx.get('target_position')
+    if target is None:
+            raise RuntimeError('ArUco target position not received')
     c = Constraints()
     pc = PositionConstraint()
     pc.header.frame_id = FRAME
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = ee.position.x
-    pp.position.y = ee.position.y
-    pp.position.z = ee.position.z
+    pp.position.x = target.position.x
+    pp.position.y = target.position.y
+    pp.position.z = target.position.z
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -276,16 +279,19 @@ def approach2_pose(ctx):
 
 def approach2_position(ctx):
     """4 위치만 목표 (반지름 5 mm 구). 손목 각은 IK가 정한다."""
-    robot, arm, ee = ctx['robot'], ctx['arm'], ctx['approach2_ee']
+    robot, arm = ctx['robot'], ctx['arm']
+    target = ctx.get('target_position')
+    if target is None:
+        raise RuntimeError('ArUco target position not received')
     c = Constraints()
     pc = PositionConstraint()
     pc.header.frame_id = FRAME
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = ee.position.x
-    pp.position.y = ee.position.y
-    pp.position.z = ee.position.z
+    pp.position.x = target.position.x
+    pp.position.y = target.position.y
+    pp.position.z = target.position.z
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -344,7 +350,7 @@ def approach1_obstacle(ctx):
                  f'충돌 지점 {bad}/{len(pts)} (0이어야 정상)')
     log_joints(robot, 'approach1 obstacle')
 
-STEPS = {'1': home, '2': gripper_open, '3': ready1, '4': approach1_pose, '5': gripper_close, '6': attach_object, '7': lift, '8': ready2, '9': approach2_pose, '10': detach_object, '11': gripper_open, '12': home}
+STEPS = {'1': home, '2': gripper_open, '3': ready1, '4': approach1_position, '5': gripper_close, '6': attach_object, '7': lift, '8': ready2, '9': approach2_position, '10': detach_object, '11': gripper_open, '12': home}
 
 class ManipulatorControl(Node):
 

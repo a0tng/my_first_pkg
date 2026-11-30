@@ -1,3 +1,5 @@
+#ros2 launch my_first_pkg core_node.launch.py
+
 import threading
 import time
 
