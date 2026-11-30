@@ -365,6 +365,14 @@ class ManipulatorControl(Node):
         )
         self.get_logger().info('Manipulator ready.')
 
+        self.maker_position = None
+        self.marker_sub = self.create_subscription(
+            PointStamped,
+            '/aruco/target_position',
+            self.marker_callback,
+            10
+        )
+
     def control_callback(self, msg: String):
         parts = msg.data.split(':',1)
         command = parts[0]
@@ -392,6 +400,10 @@ class ManipulatorControl(Node):
             self.get_logger().error(str(e))
             result.data = False
         self.pub.publish(result)
+
+    def marker_callback(self, msg):
+        self.marker_position = msg
+        self.ctx['target_position'] = msg
 
 # ---------------------------------------------------------------- main
 def main():
