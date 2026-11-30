@@ -17,6 +17,9 @@ from moveit_msgs.msg import Constraints, PositionConstraint, CollisionObject
 from shape_msgs.msg import SolidPrimitive
 from my_first_pkg import kit_moveit_config
 from linkattacher_msgs.srv import AttachLink, DetachLink
+from tf2_ros import Buffer, TransformListener
+from rclpy.duration import Duration
+import tf2_geometry_msgs
 
 LOG = get_logger('moveit_py_demo')
 
@@ -251,9 +254,9 @@ def approach1_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.position.x
-    pp.position.y = target.position.y
-    pp.position.z = target.position.z
+    pp.position.x = target.point.x
+    pp.position.y = target.point.y
+    pp.position.z = target.point.z
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -290,9 +293,9 @@ def approach2_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.position.x
-    pp.position.y = target.position.y
-    pp.position.z = target.position.z
+    pp.position.x = target.point.x
+    pp.position.y = target.point.y
+    pp.position.z = target.point.z
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -372,13 +375,16 @@ class ManipulatorControl(Node):
         )
         self.get_logger().info('Manipulator ready.')
 
-        self.maker_position = None
+        self.marker_position = None
         self.marker_sub = self.create_subscription(
             PointStamped,
             '/aruco/target_position',
             self.marker_callback,
             10
         )
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
     def control_callback(self, msg: String):
         parts = msg.data.split(':',1)
@@ -409,8 +415,23 @@ class ManipulatorControl(Node):
         self.pub.publish(result)
 
     def marker_callback(self, msg):
-        self.marker_position = msg
-        self.ctx['target_position'] = msg
+        try:
+            target = self.tf_buffer.transform(
+                msg,
+                FRAME,
+                timeout=Duration(seconds=1.0)
+            )
+            self.marker_position = target
+            self.ctx['target_position'] = target
+
+            self.get_logger().info(
+                f'ArUco target ({FRAME}): '
+                f'x={target.point.x:.3f} '
+                f'y={target.point.y:.3f} '
+                f'z={target.point.z:.3f}'
+            )
+        except Exception as e:
+            self.get_logger().warn(f'ArUco TF transform failed: {e}')
 
 # ---------------------------------------------------------------- main
 def main():
