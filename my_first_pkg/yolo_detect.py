@@ -28,7 +28,7 @@ WEIGHT_DIR = os.path.expanduser('~/ai_weights')   # 가중치를 한 곳에 모�
 class YoloDetect(Node):
     def __init__(self):
         super().__init__('yolo_detect')
-        self.declare_parameter('image_topic', '/camera/camera/color/Compressed')
+        self.declare_parameter('image_topic', '/pi_camera/image_raw/compressed')
         self.declare_parameter('conf', 0.5)
         os.makedirs(WEIGHT_DIR, exist_ok=True)
         os.chdir(WEIGHT_DIR)                     # 가중치가 여기에 받아진다
