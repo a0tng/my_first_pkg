@@ -17,7 +17,7 @@ import os
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, CompressedImage
 from std_msgs.msg import String
 from cv_bridge import CvBridge
 from ultralytics import YOLO
@@ -28,21 +28,21 @@ WEIGHT_DIR = os.path.expanduser('~/ai_weights')   # 가중치를 한 곳에 모�
 class YoloDetect(Node):
     def __init__(self):
         super().__init__('yolo_detect')
-        self.declare_parameter('image_topic', '/camera/camera/color/image_raw')
+        self.declare_parameter('image_topic', '/camera/camera/color/Compressed')
         self.declare_parameter('conf', 0.5)
         os.makedirs(WEIGHT_DIR, exist_ok=True)
         os.chdir(WEIGHT_DIR)                     # 가중치가 여기에 받아진다
         self.model = YOLO('yolov8n.pt')          # 첫 실행 시 자동 다운로드(~6MB)
         self.bridge = CvBridge()
         topic = self.get_parameter('image_topic').value
-        self.create_subscription(Image, topic, self.on_image, 10)
+        self.create_subscription(CompressedImage, topic, self.on_image, 10)
         self.pub = self.create_publisher(String, '/yolo/detections', 10)
         self.img_pub = self.create_publisher(Image, '/yolo/image', 10)   # RViz 용
         self.get_logger().info(f'YOLO ready on {topic}')
         self.get_logger().info('결과: /yolo/detections (문자열), /yolo/image (RViz)')
 
     def on_image(self, msg):
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        frame = self.bridge.compressed_imgmsg_to_cv2(msg, desired_encoding='bgr8')
         results = self.model(frame, conf=self.get_parameter('conf').value, verbose=False)
         out = []
         for b in results[0].boxes:

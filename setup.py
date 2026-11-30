@@ -48,6 +48,8 @@ setup(
             'core = my_first_pkg.core:main',
             'kit_moveit_config = my_first_pkg.kit_moveit_config:main',
             'moveit_py_demo = my_first_pkg.moveit_py_demo:main',
+            'yolo_detect = my_first_pkg.yolo_detect:main',
+            'yolo_cam = my_first_pkg.yolo_cam:main',
         ],
     },
 )
