@@ -12,9 +12,14 @@ from std_msgs.msg import String, Bool
 from moveit.planning import MoveItPy
 from moveit.core.robot_state import RobotState
 from geometry_msgs.msg import PoseStamped, Pose
+from geometry_msgs.msg import PointStamped
 from moveit_msgs.msg import Constraints, PositionConstraint, CollisionObject
 from shape_msgs.msg import SolidPrimitive
 from my_first_pkg import kit_moveit_config
+from linkattacher_msgs.srv import AttachLink, DetachLink
+from tf2_ros import Buffer, TransformListener
+from rclpy.duration import Duration
+import tf2_geometry_msgs
 
 LOG = get_logger('moveit_py_demo')
 
@@ -165,16 +170,19 @@ def approach1_pose(ctx):
 
 def approach1_position(ctx):
     """4 위치만 목표 (반지름 5 mm 구). 손목 각은 IK가 정한다."""
-    robot, arm, ee = ctx['robot'], ctx['arm'], ctx['approach1_ee']
+    robot, arm = ctx['robot'], ctx['arm']
+    target = ctx.get('target_position')
+    if target is None:
+            raise RuntimeError('ArUco target position not received')
     c = Constraints()
     pc = PositionConstraint()
     pc.header.frame_id = FRAME
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = ee.position.x
-    pp.position.y = ee.position.y
-    pp.position.z = ee.position.z
+    pp.position.x = target.point.x
+    pp.position.y = target.point.y
+    pp.position.z = target.point.z
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -201,16 +209,19 @@ def approach2_pose(ctx):
 
 def approach2_position(ctx):
     """4 위치만 목표 (반지름 5 mm 구). 손목 각은 IK가 정한다."""
-    robot, arm, ee = ctx['robot'], ctx['arm'], ctx['approach2_ee']
+    robot, arm = ctx['robot'], ctx['arm']
+    target = ctx.get('target_position')
+    if target is None:
+        raise RuntimeError('ArUco target position not received')
     c = Constraints()
     pc = PositionConstraint()
     pc.header.frame_id = FRAME
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = ee.position.x
-    pp.position.y = ee.position.y
-    pp.position.z = ee.position.z
+    pp.position.x = target.point.x
+    pp.position.y = target.point.y
+    pp.position.z = target.point.z
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -290,6 +301,17 @@ class ManipulatorControl(Node):
         )
         self.get_logger().info('Manipulator ready.')
 
+        self.marker_position = None
+        self.marker_sub = self.create_subscription(
+            PointStamped,
+            '/aruco/target_position',
+            self.marker_callback,
+            10
+        )
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
     def control_callback(self, msg: String):
         parts = msg.data.split(':',1)
         command = parts[0]
@@ -303,6 +325,7 @@ class ManipulatorControl(Node):
             sequence = ['1', '2', '3', '4', '5', '6', '7']
         elif command == 'place_target':
             sequence = ['8', '9', '10', '11', '12']
+        else:
             self.get_logger().warn(f'Unknown command: {msg.data}')
             return
         
@@ -316,6 +339,25 @@ class ManipulatorControl(Node):
             self.get_logger().error(str(e))
             result.data = False
         self.pub.publish(result)
+
+    def marker_callback(self, msg):
+        try:
+            target = self.tf_buffer.transform(
+                msg,
+                FRAME,
+                timeout=Duration(seconds=1.0)
+            )
+            self.marker_position = target
+            self.ctx['target_position'] = target
+
+            self.get_logger().info(
+                f'ArUco target ({FRAME}): '
+                f'x={target.point.x:.3f} '
+                f'y={target.point.y:.3f} '
+                f'z={target.point.z:.3f}'
+            )
+        except Exception as e:
+            self.get_logger().warn(f'ArUco TF transform failed: {e}')
 
 # ---------------------------------------------------------------- main
 def main():

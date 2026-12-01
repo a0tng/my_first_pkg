@@ -1,6 +1,7 @@
 import cv2
 from cv_bridge import CvBridge
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, PointStamped
+from std_msgs.msg import Int32, Int32MultiArray
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -51,6 +52,28 @@ class ArUcoTracker(Node):
         self.bridge = CvBridge()
         self.br = TransformBroadcaster(self)
 
+        self.target_marker_id = None
+        self.target_marker_sub = self.create_subscription(
+            Int32,
+            '/target_marker_id',
+            self.target_marker_callback,
+            10
+        )
+        self.visible_markers_pub = self.create_publisher(
+            Int32MultiArray,
+            '/aruco/visible_markers',
+            10
+        )
+        self.target_position_sub = self.create_subscription(
+            PointStamped,
+            '/aruco/target_position',
+            10
+        )
+
+    def target_marker_callback(self, msg: Int32):
+        self.target_marker_id = msg.data
+        self.get_logger().info(f'Target marker ID selected: {self.target_marker_id}')
+
     def camera_info_callback(self, camera_info_msg):
         self.camera_info_msg = camera_info_msg
         self.intrinsic_mat = np.reshape(np.array(self.camera_info_msg.k), (3, 3))
@@ -72,7 +95,15 @@ class ArUcoTracker(Node):
             cv_gray, self.marker_dict, parameters=self.ar_param
         )
         if marker_ids is None:
+            visible_msg = Int32MultiArray()
+            visible_msg.data = []
+            self.visible_markers_pub.publish(visible_msg)
             return
+
+        visible_ids = [int(mid) for mid in marker_ids.flatten()]
+        visible_msg = Int32MultiArray()
+        visible_msg.data = visible_ids
+        self.visible_markers_pub.publish(visible_msg)
 
         rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
             corners, self.marker_size, self.intrinsic_mat, self.distortion
@@ -101,6 +132,15 @@ class ArUcoTracker(Node):
             t_msg.transform.rotation.w = float(quat[3])
 
             self.br.sendTransform(t_msg)
+
+            if self.target_marker_id == int(marker_id):
+                point_msg = PointStamped()
+                point_msg.header.stamp = stamp
+                point_msg.header.frame_id = 'camera_rgb_frame'
+                point_msg.point.x = float(t_corrected[0])
+                point_msg.point.y = float(t_corrected[1])
+                point_msg.point.z = float(t_corrected[2])
+                self.target_position_pub.publish(point_msg)
 
 
 def main():
