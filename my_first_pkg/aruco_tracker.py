@@ -64,7 +64,7 @@ class ArUcoTracker(Node):
             '/aruco/visible_markers',
             10
         )
-        self.target_position_sub = self.create_subscription(
+        self.target_position_pub = self.create_publisher(
             PointStamped,
             '/aruco/target_position',
             10

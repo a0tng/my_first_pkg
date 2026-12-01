@@ -16,7 +16,6 @@ from geometry_msgs.msg import PointStamped
 from moveit_msgs.msg import Constraints, PositionConstraint, CollisionObject
 from shape_msgs.msg import SolidPrimitive
 from my_first_pkg import kit_moveit_config
-from linkattacher_msgs.srv import AttachLink, DetachLink
 from tf2_ros import Buffer, TransformListener
 from rclpy.duration import Duration
 import tf2_geometry_msgs
@@ -280,7 +279,7 @@ def approach1_obstacle(ctx):
                  f'충돌 지점 {bad}/{len(pts)} (0이어야 정상)')
     log_joints(robot, 'approach1 obstacle')
 
-STEPS = {'1': home, '2': gripper_open, '3': ready1, '4': approach1_pose, '5': gripper_close, '6': lift, '7': ready2, '8': approach2_pose, '9': gripper_open, '10': home}
+STEPS = {'1': home, '2': gripper_open, '3': ready1, '4': approach1_position, '5': gripper_close, '6': lift, '7': ready2, '8': approach2_position, '9': gripper_open, '10': home}
 
 class ManipulatorControl(Node):
 
@@ -322,9 +321,9 @@ class ManipulatorControl(Node):
         self.ctx['object_name'] = object_name
 
         if command == 'pick_target':
-            sequence = ['1', '2', '3', '4', '5', '6', '7']
+            sequence = ['1', '2', '3', '4', '5', '6']
         elif command == 'place_target':
-            sequence = ['8', '9', '10', '11', '12']
+            sequence = ['6', '7', '8', '9', '10']
         else:
             self.get_logger().warn(f'Unknown command: {msg.data}')
             return

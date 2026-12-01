@@ -124,14 +124,14 @@ class Core(Node):
 
         marker_msg = Int32()
         marker_msg.data = target_marker_id
-    
-        self.parking_event.clear()
-        self.target_marker_pub.publish(marker_msg)
 
         if not self.set_initial_pose():
             self.scenario_running = False
             return
+
+        self.parking_event.clear()
         self.target_marker_pub.publish(marker_msg)    
+        
         if not self.parking_event.wait(timeout=90.0):
             self.get_logger().error('Parking did not complete within timeout.')
             self.scenario_running = False
