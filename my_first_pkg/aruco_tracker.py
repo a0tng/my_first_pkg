@@ -1,24 +1,7 @@
-#!/usr/bin/env python3
-#
-# Copyright 2025 ROBOTIS CO., LTD.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
-# Author: ChanHyeong Lee
-
 import cv2
 from cv_bridge import CvBridge
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, PointStamped
+from std_msgs.msg import Int32
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -88,6 +71,22 @@ class ArUcoTracker(Node):
         self.bridge = CvBridge()
         self.br = TransformBroadcaster(self)
 
+        self.target_marker_sub = self.create_subscription(
+            Int32,
+            '/target_marker_id',
+            self.target_marker_callback,
+            10
+        )
+
+        self.target_position_pub = self.create_publisher(
+            PointStamped,
+            '/aruco/target_position',
+            10
+        )
+
+    def target_marker_callback(self, msg: Int32):
+        self.target_marker_id = msg.data
+
     def camera_info_callback(self, camera_info_msg):
         self.camera_info_msg = camera_info_msg
         self.intrinsic_mat = np.reshape(np.array(self.camera_info_msg.k), (3, 3))
@@ -138,6 +137,14 @@ class ArUcoTracker(Node):
             t_msg.transform.rotation.w = float(quat[3])
 
             self.br.sendTransform(t_msg)
+            if self.target_marker_id == int(marker_id):
+                point_msg = PointStamped()
+                point_msg.header.stamp = stamp
+                point_msg.header.frame_id = 'camera_rgb_frame'
+                point_msg.point.x = float(t_corrected[0])
+                point_msg.point.y = float(t_corrected[1])
+                point_msg.point.z = float(t_corrected[2])
+                self.target_position_pub.publish(point_msg)
 
 
 def main():
