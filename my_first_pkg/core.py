@@ -122,34 +122,17 @@ class Core(Node):
         end_pose_list = self.get_parameter(
             end_pose_list).get_parameter_value().double_array_value
 
-        marker_msg = Int32()
-        marker_msg.data = target_marker_id
-
+        # 1. 초기 위치 설정
         if not self.set_initial_pose():
             self.scenario_running = False
             return
 
-        self.parking_event.clear()
-        self.target_marker_pub.publish(marker_msg)    
-        
-        if not self.parking_event.wait(timeout=90.0):
-            self.get_logger().error('Parking did not complete within timeout.')
-            self.scenario_running = False
-            return
+        # 2. A 위치 이동
+        self.get_logger().info('Sending navigation goal to A.')
 
-        pick_msg = String()
-        pick_msg.data = f'pick_target:{object_name}'
-        
-        self.manipulator_event.clear()
-        self.manipulator_pub.publish(pick_msg)
-        if not self.manipulator_event.wait(timeout=30.0):
-            self.get_logger().error('Manipulator pick_target did not complete within timeout.')
-            self.scenario_running = False
-            return
-        self.get_logger().info('Manipulator pick_target completed.')
+        nav_action_client = ActionClient(
+            self, NavigateToPose, 'navigate_to_pose')
 
-        self.get_logger().info('Sending navigation goal to target location.')
-        nav_action_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         goal_msg = NavigateToPose.Goal()
         goal_msg.pose = self.list_to_pose_stamped(goal_pose_list)
 
@@ -159,79 +142,116 @@ class Core(Node):
             return
 
         send_goal_future = nav_action_client.send_goal_async(goal_msg)
+
         while not send_goal_future.done():
             time.sleep(0.1)
 
         goal_handle = send_goal_future.result()
+
         if not goal_handle.accepted:
             self.get_logger().error('Navigation goal rejected!')
             self.scenario_running = False
             return
 
-        self.get_logger().info('Navigation goal accepted, waiting for result...')
         result_future = goal_handle.get_result_async()
+
         while not result_future.done():
             time.sleep(0.1)
 
         result = result_future.result()
+
         if result.status != 4:
-            self.get_logger().error('Navigation failed!')
+            self.get_logger().error('Navigation to A failed!')
             self.scenario_running = False
             return
 
-        self.get_logger().info('Navigation reached target location.')
+        self.get_logger().info('Navigation to A completed.')
 
+        # 3. Pick 마커 탐색 및 Parking
+        marker_msg = Int32()
+        marker_msg.data = target_marker_id
+
+        self.parking_event.clear()
+        self.target_marker_pub.publish(marker_msg)
+
+        if not self.parking_event.wait(timeout=90.0):
+            self.get_logger().error('Pick parking timeout.')
+            self.scenario_running = False
+            return
+
+        # 4. Pick
+        pick_msg = String()
+        pick_msg.data = f'pick_target:{object_name}'
+
+        self.manipulator_event.clear()
+        self.manipulator_pub.publish(pick_msg)
+
+        if not self.manipulator_event.wait(timeout=30.0):
+            self.get_logger().error('Pick timeout.')
+            self.scenario_running = False
+            return
+
+        self.get_logger().info('Pick completed.')
+
+        # 5. C 위치 이동
+        self.get_logger().info('Sending navigation goal to C.')
+
+        end_goal = NavigateToPose.Goal()
+        end_goal.pose = self.list_to_pose_stamped(end_pose_list)
+
+        send_end_future = nav_action_client.send_goal_async(end_goal)
+
+        while not send_end_future.done():
+            time.sleep(0.1)
+
+        end_goal_handle = send_end_future.result()
+
+        if not end_goal_handle.accepted:
+            self.get_logger().error('Navigation to C rejected!')
+            self.scenario_running = False
+            return
+
+        end_result_future = end_goal_handle.get_result_async()
+
+        while not end_result_future.done():
+            time.sleep(0.1)
+
+        end_result = end_result_future.result()
+
+        if end_result.status != 4:
+            self.get_logger().error('Navigation to C failed!')
+            self.scenario_running = False
+            return
+
+        self.get_logger().info('Navigation to C completed.')
+
+        # 6. Place 마커 탐색 및 Parking
         goal_marker_msg = Int32()
         goal_marker_msg.data = goal_marker_id
+
         self.parking_event.clear()
         self.target_marker_pub.publish(goal_marker_msg)
 
         if not self.parking_event.wait(timeout=90.0):
-                    self.get_logger().error('Parking did not complete within timeout.')
-                    self.scenario_running = False
-                    return
-        
+            self.get_logger().error('Place parking timeout.')
+            self.scenario_running = False
+            return
+
+        # 7. Place
         place_msg = String()
         place_msg.data = f'place_target:{object_name}'
 
         self.manipulator_event.clear()
         self.manipulator_pub.publish(place_msg)
+
         if not self.manipulator_event.wait(timeout=30.0):
-            self.get_logger().error('Manipulator place_target did not complete within timeout.')
-            self.scenario_running = False
-            return
-        self.get_logger().info('Manipulator place_target completed.')
-
-        self.get_logger().info('Sending navigation goal to home.')
-
-        home_goal = NavigateToPose.Goal()
-        home_goal.pose = self.list_to_pose_stamped(end_pose_list)
-
-        send_home_future = nav_action_client.send_goal_async(home_goal) 
-
-        while not send_home_future.done():
-            time.sleep(0.1)
-
-        home_goal_handle = send_home_future.result()
-
-        if not home_goal_handle.accepted:
-            self.get_logger().error('Home navigation goal rejected!')
+            self.get_logger().error('Place timeout.')
             self.scenario_running = False
             return
 
-        home_result_future = home_goal_handle.get_result_async()
+        self.get_logger().info('Place completed.')
 
-        while not home_result_future.done():
-            time.sleep(0.1)
-
-        home_result = home_result_future.result()
-
-        if home_result.status != 4:
-            self.get_logger().error('Navigation to home failed!')
-            self.scenario_running = False
-            return
-
-        self.get_logger().info('Navigation to home completed.')
+        # 8. 시나리오 종료
         self.get_logger().info('Scenario completed.')
         self.scenario_running = False
 
