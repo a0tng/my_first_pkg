@@ -10,7 +10,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     marker_size_arg = DeclareLaunchArgument(
         'marker_size',
-        default_value='0.088',
+        default_value='0.025',
         description='marker size double value'
     )
     marker_size = LaunchConfiguration('marker_size')
