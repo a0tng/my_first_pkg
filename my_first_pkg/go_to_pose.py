@@ -26,19 +26,19 @@ class InitialPoseNode(BasicNavigator):
         start_point.header.frame_id = 'map'
         start_point.header.stamp = self.get_clock().now().to_msg()
 
-        start_point.pose.position.x = 0.0
-        start_point.pose.position.y = 0.0
+        start_point.pose.position.x = -1.74
+        start_point.pose.position.y = 0.51
         start_point.pose.position.z = 0.0
 
         start_point.pose.orientation.x = 0.0
         start_point.pose.orientation.y = 0.0
-        start_point.pose.orientation.z = 0.0
-        start_point.pose.orientation.w = 1.0
+        start_point.pose.orientation.z = 0.7071
+        start_point.pose.orientation.w = 0.7071
 
         self.setInitialPose(start_point)
 
         self.get_logger().info(
-            'Initial pose set: x=0.0, y=0.0, yaw=0.0'
+            'Initial pose set: x=-1.74, y=0.51, yaw=0.0'
         )
 
         response.success = True
