@@ -183,14 +183,9 @@ class ArUcoParking(Node):
         elif self.current_parking_sequence == self.ParkingSequence.parking.value:
             self.is_sequence_finished = self.seq_parking()
             if self.is_sequence_finished:
-                self.is_sequence_finished = False
-                if self.is_parking_retried:
-                    self.get_logger().info('Finished parking sequence')
-                    self.current_parking_sequence = self.ParkingSequence.initialization.value
-                else:
-                    self.get_logger().info('--------------------')
-                    self.current_nearby_sequence = self.NearbySequence.initial_turn.value
-                    self.current_parking_sequence = self.ParkingSequence.retry.value
+               self.is_sequence_finished = False
+               self.get_logger().info('Finished parking sequence')
+               self.current_parking_sequence = self.ParkingSequence.initialization.value
 
         elif self.current_parking_sequence == self.ParkingSequence.retry.value:
             self.is_sequence_finished = self.seq_retry_parking()

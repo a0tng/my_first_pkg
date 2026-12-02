@@ -179,9 +179,9 @@ def approach1_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.1
+    pp.position.x = target.point.x + 0.02
     pp.position.y = target.point.y
-    pp.position.z = target.point.z + 0.1
+    pp.position.z = target.point.z + 0.15
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -218,9 +218,9 @@ def approach2_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.1
+    pp.position.x = target.point.x + 0.02
     pp.position.y = target.point.y
-    pp.position.z = target.point.z + 0.1
+    pp.position.z = target.point.z + 0.15
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -279,7 +279,7 @@ def approach1_obstacle(ctx):
                  f'충돌 지점 {bad}/{len(pts)} (0이어야 정상)')
     log_joints(robot, 'approach1 obstacle')
 
-STEPS = {'1': home, '2': gripper_open, '3': approach1_position, '4': gripper_close, '6': home, '7': gripper_open, '8': approach2_position, '9': gripper_close, '10': home}
+STEPS = {'1': home, '2': gripper_open, '3': approach1_position, '4': gripper_close, '5': home, '6': approach2_position, '7': gripper_open, '8': home}
 
 class ManipulatorControl(Node):
 
@@ -321,9 +321,9 @@ class ManipulatorControl(Node):
         self.ctx['object_name'] = object_name
 
         if command == 'pick_target':
-            sequence = ['1', '2', '3', '4', '5', '6']
+            sequence = ['1', '2', '3', '4', '5']
         elif command == 'place_target':
-            sequence = ['7', '8', '9', '10']
+            sequence = ['6', '7', '8']
         else:
             self.get_logger().warn(f'Unknown command: {msg.data}')
             return
