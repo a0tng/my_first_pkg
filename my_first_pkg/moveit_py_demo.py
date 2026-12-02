@@ -254,7 +254,7 @@ def approach1_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.03
+    pp.position.x = target.point.x + 0.02
     pp.position.y = target.point.y 
     pp.position.z = target.point.z + 0.15
     pp.orientation.w = 1.0
@@ -293,7 +293,7 @@ def approach2_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.03
+    pp.position.x = target.point.x + 0.02
     pp.position.y = target.point.y 
     pp.position.z = target.point.z + 0.15
     pp.orientation.w = 1.0
@@ -354,7 +354,7 @@ def approach1_obstacle(ctx):
                  f'충돌 지점 {bad}/{len(pts)} (0이어야 정상)')
     log_joints(robot, 'approach1 obstacle')
 
-STEPS = {'1': home, '2': gripper_open,  '3': approach1_position, '4': gripper_close, '5': attach_object, '6': home, '7': approach2_position, '8': gripper_open, '9': detach_object, '10': home}
+STEPS = {'1': home, '2': gripper_open,  '3': approach1_position, '4': attach_object, '5': gripper_close, '6': home, '7': approach2_position, '8': gripper_open, '9': detach_object, '10': home}
 
 class ManipulatorControl(Node):
 
