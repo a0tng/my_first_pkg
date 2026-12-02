@@ -71,6 +71,8 @@ class ArUcoTracker(Node):
         self.bridge = CvBridge()
         self.br = TransformBroadcaster(self)
 
+        self.target_marker_id = None
+
         self.target_marker_sub = self.create_subscription(
             Int32,
             '/target_marker_id',
