@@ -58,6 +58,7 @@ class VirtualMarker(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(String, '/yolo_sam/detection', self.on_detection, 1)
         self.create_subscription(Int32, '/target_marker_id', self.on_target, 10)
+        self.create_subscription(Int32, '/virtual_marker/select', self.on_target, 10)
         self.preview_pub = self.create_publisher(PointStamped, '/virtual_marker/point', 1)
         self.target_pub = self.create_publisher(PointStamped, '/aruco/target_position', 10)
         self.status_pub = self.create_publisher(String, '/virtual_marker/status', 1)
@@ -74,6 +75,8 @@ class VirtualMarker(Node):
         self.scans.append(msg)
 
     def on_target(self, msg):
+        if self.selected_id == msg.data:
+            return
         self.selected_id = msg.data
         self.selected_at = self.get_clock().now()
 
@@ -234,7 +237,7 @@ class VirtualMarker(Node):
             self.status(True, 'preview' if test else 'target',
                         xyz=P.tolist(), range_m=float(distance), sync_error_s=dt,
                         plane_inliers=count, plane_offset=self.p('plane_offset'),
-                        calibrated=self.p('offset_calibrated'))
+                        calibrated=self.p('offset_calibrated', marker_id=self.p('marker_id'), stamp_ns=stamp.nanoseconds))
         except (ValueError, KeyError, TypeError, IndexError, TransformException,
                 cv2.error, np.linalg.LinAlgError) as e:
             self.status(False, str(e))

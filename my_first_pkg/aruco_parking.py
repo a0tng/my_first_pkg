@@ -111,6 +111,11 @@ class ArUcoParking(Node):
         self.scan_time = time.monotonic()
 
     def marker_id_callback(self, msg):
+        if msg.data == -1:
+            self.fn_stop()
+            if self.marker_frame is not None:
+                self.set_init()
+            return
         if msg.data is not None:
             self.target_marker_id = msg.data
             self.get_logger().info('Start parking sequence')
@@ -145,6 +150,8 @@ class ArUcoParking(Node):
 
         result = self.get_2D_marker_pose()
         if result is None:
+            if self.target_marker_id == 200:
+                self.is_marker_pose_received = False
             return
         pose_x, pose_y, theta = result
 
@@ -156,7 +163,14 @@ class ArUcoParking(Node):
 
     def _run(self):
         if self.marker_frame is not None:
-            self.fn_parking()
+            return
+        if(
+            self.target_marker_id == 200
+            and not self.is_marker_pose_received
+        ):
+            self.fn_stop()
+            return
+        self.fn_parking()
 
     def fn_parking(self):
         if self.current_parking_sequence == self.ParkingSequence.search_parking_lot.value:
@@ -418,6 +432,14 @@ class ArUcoParking(Node):
                 'base_link', self.marker_frame, rclpy.time.Time().to_msg())
         except Exception:
             return
+
+        if self.target_marker_id == 200:
+            stamp = trans.header
+            age = (
+                self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanoseconds) * 1e-9
+            if not 0.0 <= age <= 1.0:
+                return None
+            
 
         quaternion = (
             trans.transform.rotation.x,

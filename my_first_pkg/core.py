@@ -1,5 +1,7 @@
 import threading
 import time
+import json
+from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
@@ -54,6 +56,25 @@ class Core(Node):
             '/is_manipulator_completed',
             self.manipulator_callback,
             10
+        )
+
+        self.virtual_status = {}
+        self.virtual_status_pub = self.create_publisher(
+            Int32,
+            '/virtual_marker/select',
+            10
+        )
+
+        self.virtual_status_sub = self.create_subscription(
+            String,
+            '/virtual_marker/status',
+            self.virtual_status_callback,
+            10
+        )
+
+        self.virtual_params_client = self.create_client(
+            GetParameters,
+            '/virtual_marker/get_parameters'
         )
 
         self.selected_scenario = None
