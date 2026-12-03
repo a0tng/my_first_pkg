@@ -140,7 +140,40 @@ class Core(Node):
         pose_msg.pose.orientation.z = pose_list[5]
         pose_msg.pose.orientation.w = pose_list[6]
         return pose_msg
+    
+        def virtual_status_callback(self, msg):
+        try:
+            data = json.loads(msg.data)
+            self.virtual_status = (
+                data if isinstance(data, dict) else {}
+            )
+        except (ValueError, TypeError):
+            self.virtual_status = {}
 
+    def wait_virtual_marker(self, marker_id, since, timeout=20.0):
+
+        deadline = time.monotonic() + timeout
+
+        while rclpy.ok() and time.monotonic() < deadline:
+
+            data = self.virtual_status
+            stamp = data.get('stamp_ns', 0)
+            age = self.get_clock().now().nanoseconds - stamp
+
+            if (
+                data.get('valid') is True
+                and data.get('reason') == 'target'
+                and data.get('calibrated') is True
+                and data.get('marker_id') == marker_id
+                and stamp >= since
+                and 0 <= age <= 1_000_000_000
+            ):
+                return True
+
+            time.sleep(0.1)
+
+        return False
+    
     def run_scenario1(self):
         self.scenario_running = True
 
@@ -294,13 +327,201 @@ class Core(Node):
         self.get_logger().info('Scenario completed.')
         self.scenario_running = False
 
+    
     def run_scenario2(self):
 
-        self.get_logger().info('Scenario 2 selected.')
+        self.scenario_running = True
+        motion_started = False
+        completed = False
 
-        # 추후 Scenario 2 실행 코드 추가
+        def wait_future(future, timeout):
+            deadline = time.monotonic() + timeout
 
-        self.scenario_running = False
+            while not future.done():
+                if not rclpy.ok() or time.monotonic() >= deadline:
+                    raise RuntimeError('Response timeout')
+                time.sleep(0.1)
+
+            return future.result()
+
+        def navigate(pose_list, name):
+
+            self.get_logger().info(
+                f'Sending navigation goal to {name}.')
+
+            goal = NavigateToPose.Goal()
+            goal.pose = self.list_to_pose_stamped(pose_list)
+
+            handle = wait_future(
+                nav_client.send_goal_async(goal), 10.0)
+
+            if not handle.accepted:
+                raise RuntimeError(f'Navigation to {name} rejected')
+
+            try:
+                result = wait_future(
+                    handle.get_result_async(), 120.0)
+            except RuntimeError:
+                handle.cancel_goal_async()
+                raise
+
+            if result.status != 4:
+                raise RuntimeError(f'Navigation to {name} failed')
+
+            self.get_logger().info(
+                f'Navigation to {name} completed.')
+
+        def parking(marker_id):
+
+            self.parking_event.clear()
+
+            self.target_marker_pub.publish(
+                Int32(data=marker_id))
+
+            if not self.parking_event.wait(timeout=90.0):
+                raise RuntimeError(
+                    f'Parking {marker_id} timeout')
+
+        def manipulate(command):
+
+            self.manipulator_event.clear()
+
+            self.manipulator_pub.publish(
+                String(data=f'{command}:{object_name}'))
+
+            if not self.manipulator_event.wait(timeout=30.0):
+                raise RuntimeError(f'{command} timeout')
+
+        try:
+
+            # 1. YAML Parameter
+            prefix = 'scenario.room2.'
+
+            target_marker_id = self.get_parameter(
+                prefix + 'target_marker_id').value
+
+            object_name = self.get_parameter(
+                prefix + 'object_name').value
+
+            goal_marker_id = self.get_parameter(
+                prefix + 'goal_marker_id').value
+
+            goal_pose_list = self.get_parameter(
+                prefix + 'goal_pose').value
+
+            end_pose_list = self.get_parameter(
+                prefix + 'end_pose').value
+
+            # 2. Virtual Marker 실행 상태 확인
+            if not self.virtual_param_client.wait_for_service(
+                timeout_sec=5.0
+            ):
+                raise RuntimeError('Virtual Marker unavailable')
+
+            req = GetParameters.Request()
+            req.names = [
+                'test_mode',
+                'offset_calibrated',
+                'marker_id'
+            ]
+
+            response = wait_future(
+                self.virtual_param_client.call_async(req), 5.0)
+
+            test_mode = response.values[0].bool_value
+            calibrated = response.values[1].bool_value
+            marker_id = response.values[2].integer_value
+
+            if test_mode or not calibrated:
+                raise RuntimeError(
+                    'Virtual Marker calibration required')
+
+            if marker_id != target_marker_id:
+                raise RuntimeError('Virtual Marker ID mismatch')
+
+            # 3. 초기 위치 설정
+            if not self.set_initial_pose():
+                raise RuntimeError('Initial pose failed')
+
+            nav_client = ActionClient(
+                self, NavigateToPose, 'navigate_to_pose')
+
+            if not nav_client.wait_for_server(timeout_sec=10.0):
+                raise RuntimeError('Nav2 unavailable')
+
+            # 4. B 위치 이동
+            motion_started = True
+            navigate(goal_pose_list, 'B')
+
+            # 5. Virtual Marker 생성
+            self.virtual_status = {}
+
+            since = self.get_clock().now().nanoseconds
+
+            self.virtual_select_pub.publish(
+                Int32(data=target_marker_id))
+
+            self.get_logger().info(
+                'Waiting for Virtual Marker...')
+
+            if not self.wait_virtual_marker(
+                target_marker_id, since
+            ):
+                raise RuntimeError('Virtual Marker not detected')
+
+            # 6. Virtual Marker Parking
+            parking(target_marker_id)
+
+            # Parking 이후 최신 물체 좌표 확보
+            since = self.get_clock().now().nanoseconds
+
+            if not self.wait_virtual_marker(
+                target_marker_id, since, timeout=5.0
+            ):
+                raise RuntimeError('Fresh grasp target unavailable')
+
+            # 7. Pick
+            manipulate('pick_target')
+
+            self.get_logger().info('Pick completed.')
+
+            # Virtual Marker 비활성화
+            self.virtual_select_pub.publish(Int32(data=-1))
+
+            # 8. C 위치 이동
+            navigate(end_pose_list, 'C')
+
+            # 9. 실제 ArUco Parking
+            parking(goal_marker_id)
+
+            # 10. Place
+            manipulate('place_target')
+
+            self.get_logger().info('Place completed.')
+
+            # 11. 종료
+            self.get_logger().info('Scenario 2 completed.')
+            completed = True
+
+        except Exception as e:
+
+            self.get_logger().error(
+                f'Scenario 2 failed: {e}')
+
+            if motion_started:
+                self.target_marker_pub.publish(
+                    Int32(data=-1))
+
+                self.get_logger().error(
+                    'Check robot state before restarting Core.')
+
+        finally:
+
+            self.virtual_select_pub.publish(Int32(data=-1))
+
+            # 주행 이후 실패 시 중복 실행 방지
+            self.scenario_running = motion_started and not completed
+
 
 def main(args=None):
     rclpy.init(args=args)
