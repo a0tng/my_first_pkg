@@ -618,19 +618,6 @@ class Core(Node):
                 'Virtual Marker parking completed.'
             )
 
-            # Parking 이후 최신 물체 좌표 확인
-
-            since = self.get_clock().now().nanoseconds
-
-            if not self.wait_virtual_marker(
-                target_marker_id,
-                since,
-                timeout=5.0
-            ):
-                raise RuntimeError(
-                    'Fresh grasp target unavailable'
-                )
-
                         # 7. 고정 좌표 기준 Pick
 
             since = self.get_clock().now().nanoseconds
@@ -663,6 +650,9 @@ class Core(Node):
                 raise RuntimeError('Pick timeout')
 
             self.get_logger().info('Pick completed.')
+            self.virtual_select_pub.publish(
+                Int32(data=-1)
+            )
 
             # 8. End Pose 이동
 
