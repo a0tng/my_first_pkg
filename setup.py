@@ -50,6 +50,7 @@ setup(
             'moveit_py_demo = my_first_pkg.moveit_py_demo:main',
             'yolo_cam_detect = my_first_pkg.yolo_cam_detect:main',
             'virtual_marker = my_first_pkg.virtual_marker:main',
+            'llm_cmd = my_first_pkg.llm_cmd:main',
         ],
     },
 )

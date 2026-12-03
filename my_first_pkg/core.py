@@ -166,8 +166,8 @@ class Core(Node):
                 return True
 
             time.sleep(0.1)
-            
-            return False
+
+        return False
 
     def run_scenario1(self):
         self.scenario_running = True

@@ -25,6 +25,7 @@ def generate_launch_description():
         parameters=[{
             'launch_mode': launch_mode,
             'marker_size': marker_size,
+            'use_sim_time': True,
         }],
     )
 
@@ -33,6 +34,7 @@ def generate_launch_description():
         executable='aruco_parking',
         name='aruco_parking',
         output='screen',
+        parameters=[{'use_sim_time': True}],
     )
 
     return LaunchDescription([

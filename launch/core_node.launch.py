@@ -55,6 +55,7 @@ def generate_launch_description():
         package='my_first_pkg',
         executable='go_to_pose',
         output='screen',
+        parameters=[{'use_sim_time': True}],
     )
 
     launch_aruco = IncludeLaunchDescription(
@@ -117,6 +118,7 @@ def generate_launch_description():
         executable='moveit_py_demo',
         arguments=['--sim', '--serve',],
         output='screen',
+        parameters=[{'use_sim_time': True}],
     )
     core_node = Node(
             package='my_first_pkg',
@@ -124,6 +126,7 @@ def generate_launch_description():
             name='core',
             parameters=[
                 scenario_yaml,
+                {'use_sim_time': True},
             ]
         )
 
@@ -131,6 +134,7 @@ def generate_launch_description():
         package='my_first_pkg',
         executable='llm_cmd',
         output='screen',
+        parameters=[{'use_sim_time': True}],
     )
 
     launch_yolo_sam = ExecuteProcess(
@@ -139,7 +143,7 @@ def generate_launch_description():
             '-m',
             'my_first_pkg.yolo_cam_detect',
             '--ros-args',
-            '-p', 'image_topic:=/camera/image_raw/compressed',
+            '-p', 'image_topic:=/pi_camera/image_raw/compressed',
             '-p', 'target_class:=bottle',
             '-p', 'use_sim_time:=true',
         ],
@@ -151,7 +155,7 @@ def generate_launch_description():
         package='my_first_pkg',
         executable='virtual_marker',
         parameters=[{
-            'camera_info_topic': '/camera/camera_info',
+            'camera_info_topic': '/pi_camera/camera_info',
             'camera_frame': 'camera_rgb_frame',
             'marker_id': 200,
             'test_mode': True,
