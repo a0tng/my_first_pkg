@@ -144,7 +144,7 @@ def generate_launch_description():
             'my_first_pkg.yolo_cam_detect',
             '--ros-args',
             '-p', 'image_topic:=/pi_camera/image_raw/compressed',
-            '-p', 'target_class:=bottle',
+            '-p', 'target_class:=cup',
             '-p', 'use_sim_time:=true',
         ],
         condition=IfCondition(enable_scenario2),
