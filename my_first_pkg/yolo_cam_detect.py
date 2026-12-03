@@ -30,7 +30,7 @@ class YoloSamDetect(Node):
             'image_topic',
             '/pi_camera/image_raw/compressed'
         )
-        self.declare_parameter('conf', 0.5)
+        self.declare_parameter('conf', 0.25)
         self.declare_parameter('target_class', '')
         self.declare_parameter('yolo_model', 'yolov8n.pt')
         self.declare_parameter('sam_model', 'sam2.1_t.pt')

@@ -133,6 +133,7 @@ def generate_launch_description():
     launch_llm = Node(
         package='my_first_pkg',
         executable='llm_cmd',
+        prefix='gnome-terminal --wait --',
         output='screen',
         parameters=[{'use_sim_time': True}],
     )
@@ -158,8 +159,8 @@ def generate_launch_description():
             'camera_info_topic': '/pi_camera/camera_info',
             'camera_frame': 'camera_rgb_frame',
             'marker_id': 200,
-            'test_mode': True,
-            'offset_calibrated': False,
+            'test_mode': False,
+            'offset_calibrated': True,
             'plane_offset': 0.0,
             'use_sim_time': True,
         }],

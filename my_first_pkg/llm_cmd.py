@@ -1,3 +1,6 @@
+import subprocess
+import threading
+import time
 import json
 import requests
 import rclpy
@@ -18,6 +21,26 @@ SYSTEM = (
 
 ALLOWED = {'room1', 'room2'}
 
+def start_ollama():
+    try:
+        res = requests.get('http://localhost:11434/api/status', timeout=2)
+        res.raise_for_status()
+        return True
+    except requests.RequestException:
+        pass
+    try:
+        subprocess.Popen(['ollama', 'serve'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        print(f'Failed to start Ollama: {e}')
+        return False
+    for _ in range(20):
+        try:
+            res = requests.get('http://localhost:11434/api/tags', timeout=1)
+            res.raise_for_status()
+            return True
+        except requests.RequestException:
+            time.sleep(1)
+    return False
 
 class LlmCmd(Node):
     def __init__(self):
@@ -51,15 +74,32 @@ class LlmCmd(Node):
 
         self.get_logger().info(
             f'Selected scenario: {scenario}')
+        
+    def terminal_input(self):
+        print('\n=== Robot LLM Terminal ===')
+        print('Type your command and press Enter.')
+        while rclpy.ok():
+            try:
+                command = input('Robot > ').strip()
+                if command:
+                    self.on_cmd(String(data=command))
+            except (EOFError, KeyboardInterrupt):
+                break
 
 def main():
+    if not start_ollama():
+        print('ollama 연결실패')
+        return
     rclpy.init()
     node = LlmCmd()
+    input_thread = threading.Thread(target=node.terminal_input, daemon=True)
+    input_thread.start()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
+        rclpy.try_shutdown()
         node.destroy_node()
 
 
