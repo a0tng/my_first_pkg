@@ -168,11 +168,7 @@ class Core(Node):
         except (ValueError, TypeError):
             self.virtual_status = {}
 
-        def wait_virtual_marker(
-        self, marker_id, since,
-        timeout=20.0,
-        acquired_since=None
-    ):
+    def wait_virtual_marker(self, marker_id, since, timeout=20.0, acquired_since=None):
 
         deadline = time.monotonic() + timeout
 

@@ -386,7 +386,7 @@ class ManipulatorControl(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        def control_callback(self, msg: String):
+    def control_callback(self, msg: String):
 
         parts = msg.data.split(':', 1)
         command = parts[0]

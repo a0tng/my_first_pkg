@@ -78,7 +78,7 @@ class VirtualMarker(Node):
         self.scans.append(msg)
 
     def on_select(self, msg):
-        self.selected_id == msg.data    
+        self.selected_id = msg.data    
         self.selected_at = self.get_clock().now()
         self.locked_target = None
 
