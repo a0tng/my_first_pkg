@@ -273,7 +273,7 @@ class Core(Node):
         self.scenario_running = False
 
 
-        def run_scenario2(self):
+    def run_scenario2(self):
 
         self.scenario_running = True
         motion_started = False
