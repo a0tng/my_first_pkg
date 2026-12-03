@@ -1,3 +1,7 @@
+import os
+from launch.actions import ExecuteProcess
+from launch.conditions import IfCondition
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.actions import IncludeLaunchDescription
@@ -14,6 +18,20 @@ def generate_launch_description():
         description='marker size double value'
     )
     marker_size = LaunchConfiguration('marker_size')
+
+    ai_python_arg = DeclareLaunchArgument(
+        'ai_python',
+        default_value=os.path.expanduser('~/miniconda3/envs/ire_ai/bin/python'),
+        description='AI Python executable'
+    )
+    ai_python = LaunchConfiguration('ai_python')
+
+    scenario2_arg = DeclareLaunchArgument(
+        'enable_scenario2',
+        default_value='false',
+    )
+
+    enable_scenario2 = LaunchConfiguration('enable_scenario2')  
 
     scenario_yaml = PathJoinSubstitution([
         FindPackageShare('my_first_pkg'),
@@ -86,7 +104,7 @@ def generate_launch_description():
             ]
         )
         
-        launch_llm = Node(
+    launch_llm = Node(
         package='my_first_pkg',
         executable='llm_cmd',
         output='screen',
@@ -123,9 +141,14 @@ def generate_launch_description():
 
     return LaunchDescription([
         marker_size_arg,
+        ai_python_arg,
+        scenario2_arg,
         launch_initial_pose,
         launch_aruco,
         launch_nav2,
         launch_manipulator,
+        launch_llm,
+        launch_yolo_sam,
+        launch_virtual_marker,
         core_node,
     ])

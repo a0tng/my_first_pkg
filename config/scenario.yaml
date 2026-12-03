@@ -9,9 +9,9 @@ core:
         goal_marker_id: 1
         end_pose: [1.10, -0.67, 0.0, 0.0, 0.0, 0.7071, 0.7071]
       room2:
-        target_marker_id: 2
+        target_marker_id: 200
         object_name: object2
         goal_pose: [-1.0, 1.0, 0.0, 0.0, 0.0, 0.9239, 0.3827]
-        goal_marker_id: 3
-        end_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        goal_marker_id: 1
+        end_pose: [1.10, -0.67, 0.0, 0.0, 0.0, 0.7071, 0.7071]
       
