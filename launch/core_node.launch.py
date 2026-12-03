@@ -1,3 +1,7 @@
+import os
+from launch.actions import ExecuteProcess
+from launch.conditions import IfCondition
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.actions import IncludeLaunchDescription
@@ -24,6 +28,21 @@ def generate_launch_description():
         default_value='0.088',
         description='marker size double value'
     )
+
+    ai_python_arg = DeclareLaunchArgument(
+        'ai_python',
+        default_value=os.path.expanduser('~/miniconda3/envs/ire_ai/bin/python'),
+        description='AI Python executable'
+    )
+    ai_python = LaunchConfiguration('ai_python')
+
+    scenario2_arg = DeclareLaunchArgument(
+        'enable_scenario2',
+        default_value='false',
+    )
+
+    enable_scenario2 = LaunchConfiguration('enable_scenario2')
+
     marker_size = LaunchConfiguration('marker_size')
 
     scenario_yaml = PathJoinSubstitution([
@@ -108,13 +127,54 @@ def generate_launch_description():
             ]
         )
 
+    launch_llm = Node(
+        package='my_first_pkg',
+        executable='llm_cmd',
+        output='screen',
+    )
+
+    launch_yolo_sam = ExecuteProcess(
+        cmd=[
+            ai_python,
+            '-m',
+            'my_first_pkg.yolo_cam_detect',
+            '--ros-args',
+            '-p', 'image_topic:=/camera/image_raw/compressed',
+            '-p', 'target_class:=bottle',
+            '-p', 'use_sim_time:=true',
+        ],
+        condition=IfCondition(enable_scenario2),
+        output='screen',
+    )
+
+    launch_virtual_marker = Node(
+        package='my_first_pkg',
+        executable='virtual_marker',
+        parameters=[{
+            'camera_info_topic': '/camera/camera_info',
+            'camera_frame': 'camera_rgb_frame',
+            'marker_id': 200,
+            'test_mode': True,
+            'offset_calibrated': False,
+            'plane_offset': 0.0,
+            'use_sim_time': True,
+        }],
+        condition=IfCondition(enable_scenario2),
+        output='screen',
+    )
+
     return LaunchDescription([
         launch_mode_arg,
         marker_size_arg,
+        ai_python_arg,
+        scenario2_arg,
         launch_initial_pose,
         launch_aruco,
         launch_gazebo,
         launch_nav2,
         launch_manipulator,
         core_node,
+        launch_llm,
+        launch_yolo_sam,
+        launch_virtual_marker,
     ])

@@ -1,7 +1,8 @@
 #ros2 launch my_first_pkg core_node.launch.py
-
 import threading
 import time
+import json
+from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
@@ -57,19 +58,51 @@ class Core(Node):
             10
         )
 
+        self.virtual_status = {}
+        self.virtual_select_pub = self.create_publisher(
+            Int32,
+            '/virtual_marker/select',
+            10
+        )
+
+        self.virtual_status_sub = self.create_subscription(
+            String,
+            '/virtual_marker/status',
+            self.virtual_status_callback,
+            10
+        )
+
+        self.virtual_param_client = self.create_client(
+            GetParameters,
+            '/virtual_marker/get_parameters'
+        )
+
         self.selected_scenario = None
         self.scenario_running = False
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
 
     def scenario_callback(self, msg: String):
-        if not self.scenario_running:
-            self.selected_scenario = msg.data
-            self.get_logger().info(f'Selected scenario: {self.selected_scenario}')
-            thread = threading.Thread(target=self.run_scenario)
-            thread.start()
+        if self.scenario_running:
+            self.get_logger().info(
+                'A scenario is already running.')
+            return
+
+        self.selected_scenario = msg.data.strip() 
+
+        if self.selected_scenario == 'room1':
+            target = self.run_scenario1
+
+        elif self.selected_scenario == 'room2':
+            target = self.run_scenario2
         else:
-            self.get_logger().info('A scenario is already running.')
+            self.get_logger().warn('Invalid scenario.')
+            return
+        
+        self.scenario_running = True
+        self.get_logger().info(f'Selected scenario: {self.selected_scenario}')
+        thread = threading.Thread(target=target)
+        thread.start()
 
     def set_initial_pose(self):
         if not self.initial_pose_client.wait_for_service(timeout_sec=5.0):
@@ -103,7 +136,40 @@ class Core(Node):
         pose_msg.pose.orientation.w = pose_list[6]
         return pose_msg
 
-    def run_scenario(self):
+    def virtual_status_callback(self, msg):
+        try:
+            data = json.loads(msg.data)
+            self.virtual_status = (
+                data if isinstance(data, dict) else {}
+            )
+        except (ValueError, TypeError):
+            self.virtual_status = {}
+
+    def wait_virtual_marker(self, marker_id, since, timeout=20.0):
+
+        deadline = time.monotonic() + timeout
+
+        while rclpy.ok() and time.monotonic() < deadline:
+
+            data = self.virtual_status
+            stamp = data.get('stamp_ns', 0)
+            age = self.get_clock().now().nanoseconds - stamp
+
+            if (
+                data.get('valid') is True
+                and data.get('reason') == 'target'
+                and data.get('calibrated') is True
+                and data.get('marker_id') == marker_id
+                and stamp >= since
+                and 0 <= age <= 1_000_000_000
+            ):
+                return True
+
+            time.sleep(0.1)
+            
+            return False
+
+    def run_scenario1(self):
         self.scenario_running = True
 
         target_marker_id = 'scenario.' + self.selected_scenario + '.target_marker_id'

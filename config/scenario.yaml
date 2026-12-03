@@ -9,7 +9,7 @@ core:
         goal_marker_id: 4
         end_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
       room2:
-        target_marker_id: 1
+        target_marker_id: 200
         object_name: object2
         goal_pose: [-1.0, 1.0, 0.0, 0.0, 0.0, 0.9239, 0.3827]
         goal_marker_id: 5
