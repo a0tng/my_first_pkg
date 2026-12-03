@@ -61,7 +61,7 @@ class Core(Node):
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
 
-        def scenario_callback(self, msg: String):
+    def scenario_callback(self, msg: String):
 
         if self.scenario_running:
             self.get_logger().info(
