@@ -105,7 +105,7 @@ class Core(Node):
         pose_msg.pose.orientation.w = pose_list[6]
         return pose_msg
 
-    def run_scenario(self):
+    def run_scenario1(self):
         self.scenario_running = True
 
         target_marker_id = 'scenario.' + self.selected_scenario + '.target_marker_id'
@@ -203,7 +203,13 @@ class Core(Node):
 
         self.get_logger().info('Scenario completed.')
         self.scenario_running = False
+        
+    def run_scenario2(self):
+        self.get_logger().info('Scenario 2 selected.')
 
+        # 추후 Scenario 2 실행 코드 추가
+
+        self.scenario_running = False
 
 def main(args=None):
     rclpy.init(args=args)
