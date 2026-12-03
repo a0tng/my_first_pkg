@@ -61,18 +61,31 @@ class Core(Node):
         self.manipulator_event = threading.Event()
 
     def scenario_callback(self, msg: String):
-        if not self.scenario_running:
-            self.selected_scenario = msg.data
-            self.get_logger().info(f'Selected scenario: {self.selected_scenario}')
-            thread = threading.Thread(target=self.run_scenario)
-            thread.start()
-        else:
-            self.get_logger().info('A scenario is already running.')
 
-    def parking_callback(self, msg: Bool):
-        if msg.data:
-            self.get_logger().info('Parking completed')
-            self.parking_event.set()
+        if self.scenario_running:
+            self.get_logger().info(
+                'A scenario is already running.')
+            return
+
+        self.selected_scenario = msg.data.strip()
+
+        if self.selected_scenario == 'room1':
+            target = self.run_scenario1
+
+        elif self.selected_scenario == 'room2':
+            target = self.run_scenario2
+
+        else:
+            self.get_logger().warn('Invalid scenario.')
+            return
+
+        self.scenario_running = True
+
+        self.get_logger().info(
+            f'Selected scenario: {self.selected_scenario}')
+
+        thread = threading.Thread(target=target)
+        thread.start()
 
     def manipulator_callback(self, msg: Bool):
         if msg.data:
