@@ -1,14 +1,3 @@
-#!/usr/bin/env python3
-"""12주차 — LLM 파싱 노드: 자연어 명령 → 검증된 미션 JSON.
-
-/voice_cmd(String) 를 받아 로컬 Ollama에 보내고, JSON 스키마 검증을
-통과한 경우에만 /mission_goal(String) 로 발행한다.
-
-  ros2 run ire_week12_ai_demo llm_cmd
-  ros2 topic pub --once /voice_cmd std_msgs/msg/String "{data: '빨간 블록 가져와'}"
-
-원칙: LLM은 조타수가 아니라 통역사 — 출력은 반드시 검증 후 사용.
-"""
 import json
 import requests
 import rclpy

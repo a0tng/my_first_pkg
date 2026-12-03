@@ -42,6 +42,9 @@ setup(
             'core = my_first_pkg.core:main',
             'kit_moveit_config = my_first_pkg.kit_moveit_config:main',
             'moveit_py_demo = my_first_pkg.moveit_py_demo:main',
+            'yolo_cam_detect = my_first_pkg.yolo_cam_detect:main',
+            'virtual_marker = my_first_pkg.virtual_marker:main',
+            'llm_cmd = my_first_pkg.llm_cmd:main',
         ],
     },
 )
