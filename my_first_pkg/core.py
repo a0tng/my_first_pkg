@@ -61,15 +61,33 @@ class Core(Node):
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
 
-    def scenario_callback(self, msg: String):
-        if not self.scenario_running:
-            self.selected_scenario = msg.data
-            self.get_logger().info(f'Selected scenario: {self.selected_scenario}')
-            thread = threading.Thread(target=self.run_scenario)
-            thread.start()
-        else:
-            self.get_logger().info('A scenario is already running.')
+        def scenario_callback(self, msg: String):
 
+        if self.scenario_running:
+            self.get_logger().info(
+                'A scenario is already running.')
+            return
+
+        self.selected_scenario = msg.data.strip()
+
+        if self.selected_scenario == 'room1':
+            target = self.run_scenario1
+
+        elif self.selected_scenario == 'room2':
+            target = self.run_scenario2
+
+        else:
+            self.get_logger().warn('Invalid scenario.')
+            return
+
+        self.scenario_running = True
+
+        self.get_logger().info(
+            f'Selected scenario: {self.selected_scenario}')
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        
     def set_initial_pose(self):
         if not self.initial_pose_client.wait_for_service(timeout_sec=5.0):
             self.get_logger().error('Initial pose service not available')
@@ -102,7 +120,7 @@ class Core(Node):
         pose_msg.pose.orientation.w = pose_list[6]
         return pose_msg
 
-    def run_scenario(self):
+    def run_scenario1(self):
         self.scenario_running = True
 
         target_marker_id = 'scenario.' + self.selected_scenario + '.target_marker_id'
@@ -253,6 +271,14 @@ class Core(Node):
 
         # 8. 시나리오 종료
         self.get_logger().info('Scenario completed.')
+        self.scenario_running = False
+
+    def run_scenario2(self):
+
+        self.get_logger().info('Scenario 2 selected.')
+
+        # 추후 Scenario 2 실행 코드 추가
+
         self.scenario_running = False
 
 def main(args=None):
