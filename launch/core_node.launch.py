@@ -85,6 +85,41 @@ def generate_launch_description():
                 scenario_yaml,
             ]
         )
+        
+        launch_llm = Node(
+        package='my_first_pkg',
+        executable='llm_cmd',
+        output='screen',
+    )
+
+    launch_yolo_sam = ExecuteProcess(
+        cmd=[
+            ai_python,
+            '-m',
+            'my_first_pkg.yolo_cam_detect',
+            '--ros-args',
+            '-p', 'image_topic:=/camera/image_raw/compressed',
+            '-p', 'target_class:=bottle',
+        ],
+        condition=IfCondition(enable_scenario2),
+        output='screen',
+    )
+
+    launch_virtual_marker = Node(
+        package='my_first_pkg',
+        executable='virtual_marker',
+        parameters=[{
+            'camera_info_topic': '/camera/camera_info',
+            'camera_frame': 'camera_rgb_frame',
+            'marker_id': 200,
+            'test_mode': True,
+            'offset_calibrated': False,
+            'plane_offset': 0.0,
+            'use_sim_time': False,
+        }],
+        condition=IfCondition(enable_scenario2),
+        output='screen',
+    )
 
     return LaunchDescription([
         marker_size_arg,
