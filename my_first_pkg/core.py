@@ -369,22 +369,24 @@ class Core(Node):
 
             # 2. 초기 자세 설정
 
+            self.get_logger().info('Setting initial pose.')
+
             if not self.set_initial_pose():
                 raise RuntimeError('Initial pose failed')
 
             # 3. Goal Pose 이동
 
             self.get_logger().info(
-                'Moving to goal pose.'
+                f'Moving to goal pose: {goal_pose_list}'
             )
 
             motion_started = True
 
             navigate(goal_pose_list)
 
-            self.get_logger().info(
-                'Goal pose reached.'
-            )
+            motion_started = False
+
+            self.get_logger().info('Goal pose reached.')
 
             # 4. Virtual Marker 상태 확인
 
@@ -464,6 +466,7 @@ class Core(Node):
 
             self.parking_event.clear()
 
+            motion_started = True
             parking_started = True
 
             self.target_marker_pub.publish(marker_msg)
@@ -595,6 +598,12 @@ class Core(Node):
             self.scenario_running = (
                 motion_started and not completed
             )
+            if self.scenario_running:
+                self.get_logger().warn(
+                    'Scenario locked: check robot state'
+                )
+            else:
+                self.get_logger().info('Ready for next LLM command.')
 
 
 def main(args=None):

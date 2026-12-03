@@ -23,7 +23,7 @@ ALLOWED = {'room1', 'room2'}
 
 def start_ollama():
     try:
-        res = requests.get('http://localhost:11434/api/status', timeout=2)
+        res = requests.get('http://localhost:11434/api/tags', timeout=2)
         res.raise_for_status()
         return True
     except requests.RequestException:

@@ -38,7 +38,7 @@ def generate_launch_description():
 
     scenario2_arg = DeclareLaunchArgument(
         'enable_scenario2',
-        default_value='false',
+        default_value='true',
     )
 
     enable_scenario2 = LaunchConfiguration('enable_scenario2')
@@ -124,6 +124,7 @@ def generate_launch_description():
             package='my_first_pkg',
             executable='core',
             name='core',
+            output='screen',
             parameters=[
                 scenario_yaml,
                 {'use_sim_time': True},
