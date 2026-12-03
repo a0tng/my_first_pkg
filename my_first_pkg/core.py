@@ -109,12 +109,12 @@ class Core(Node):
         thread = threading.Thread(target=target)
         thread.start()
 
-        def set_initial_pose(self):
+            def set_initial_pose(self):
 
-            if not self.initial_pose_client.wait_for_service(
-               timeout_sec=10.0
+        if not self.initial_pose_client.wait_for_service(
+            timeout_sec=10.0
         ):
-               return False
+            return False
 
         future = self.initial_pose_client.call_async(
             Trigger.Request()
@@ -123,7 +123,6 @@ class Core(Node):
         deadline = time.monotonic() + 15.0
 
         while not future.done():
-
             if not rclpy.ok():
                 return False
 
@@ -137,7 +136,6 @@ class Core(Node):
 
         except Exception:
             return False
-
     def parking_callback(self, msg: Bool):
         if msg.data:
             self.get_logger().info('Parking completed')
@@ -306,7 +304,7 @@ class Core(Node):
         parking_started = False
 
         # Nav2 이동 함수
-    def navigate(pose_list):
+        def navigate(pose_list):
 
             nav_node = rclpy.create_node(
                 'scenario2_navigation',
