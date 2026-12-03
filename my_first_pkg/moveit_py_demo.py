@@ -386,15 +386,46 @@ class ManipulatorControl(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-    def control_callback(self, msg: String):
-        parts = msg.data.split(':',1)
+        def control_callback(self, msg: String):
+
+        parts = msg.data.split(':', 1)
         command = parts[0]
-        if len(parts) == 2:
+
+        if command == 'pick_virtual':
+
+            try:
+                object_name, x, y, z = parts[1].split(':')
+
+                x, y, z = float(x), float(y), float(z)
+
+                if not all(math.isfinite(v) for v in (x, y, z)):
+                    raise ValueError('Invalid target coordinate')
+
+                target = PointStamped()
+
+                target.header.frame_id = FRAME
+                target.header.stamp = self.get_clock().now().to_msg()
+
+                target.point.x = x
+                target.point.y = y
+                target.point.z = z
+
+                self.ctx['target_position'] = target
+
+                command = 'pick_target'
+
+            except (ValueError, IndexError) as e:
+                self.get_logger().error(str(e))
+                self.pub.publish(Bool(data=False))
+                return
+
+        elif len(parts) == 2:
             object_name = parts[1]
+
         else:
             object_name = 'object1'
-        self.ctx['object_name'] = object_name
 
+        self.ctx['object_name'] = object_name
         if command == 'pick_target':
             sequence = ['1', '2', '3', '4', '5', '6']
         elif command == 'place_target':
