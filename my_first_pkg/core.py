@@ -59,7 +59,7 @@ class Core(Node):
         )
 
         self.virtual_status = {}
-        self.virtual_status_pub = self.create_publisher(
+        self.virtual_select_pub = self.create_publisher(
             Int32,
             '/virtual_marker/select',
             10
@@ -72,7 +72,7 @@ class Core(Node):
             10
         )
 
-        self.virtual_params_client = self.create_client(
+        self.virtual_param_client = self.create_client(
             GetParameters,
             '/virtual_marker/get_parameters'
         )

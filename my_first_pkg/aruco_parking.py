@@ -162,7 +162,7 @@ class ArUcoParking(Node):
         self.is_marker_pose_received = True
 
     def _run(self):
-        if self.marker_frame is not None:
+        if self.marker_frame is None:
             return
         if(
             self.target_marker_id == 200
@@ -434,9 +434,9 @@ class ArUcoParking(Node):
             return
 
         if self.target_marker_id == 200:
-            stamp = trans.header
+            stamp = trans.header.stamp
             age = (
-                self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanoseconds) * 1e-9
+                self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) * 1e-9
             if not 0.0 <= age <= 1.0:
                 return None
             

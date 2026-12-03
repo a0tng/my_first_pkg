@@ -237,7 +237,7 @@ class VirtualMarker(Node):
             self.status(True, 'preview' if test else 'target',
                         xyz=P.tolist(), range_m=float(distance), sync_error_s=dt,
                         plane_inliers=count, plane_offset=self.p('plane_offset'),
-                        calibrated=self.p('offset_calibrated', marker_id=self.p('marker_id'), stamp_ns=stamp.nanoseconds))
+                        calibrated=self.p('offset_calibrated'), marker_id=self.p('marker_id'), stamp_ns=stamp.nanoseconds)
         except (ValueError, KeyError, TypeError, IndexError, TransformException,
                 cv2.error, np.linalg.LinAlgError) as e:
             self.status(False, str(e))
