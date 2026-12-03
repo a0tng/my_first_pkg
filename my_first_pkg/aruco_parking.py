@@ -185,7 +185,10 @@ class ArUcoParking(Node):
             if self.is_sequence_finished:
                 self.get_logger().info('Finished align direction sequence')
                 self.is_sequence_finished = False
-                self.current_parking_sequence = self.ParkingSequence.move_nearby_parking_lot.value
+                if self.target_marker_id == 200:
+                    self.current_parking_sequence = self.ParkingSequence.parking.value
+                else:
+                    self.current_parking_sequence = self.ParkingSequence.move_nearby_parking_lot.value
 
         elif self.current_parking_sequence == self.ParkingSequence.move_nearby_parking_lot.value:
             self.is_sequence_finished = self.seq_move_nearby_parking_lot()

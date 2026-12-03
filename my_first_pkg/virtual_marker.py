@@ -48,6 +48,8 @@ class VirtualMarker(Node):
         self.scans = deque(maxlen=40)
         self.selected_id = None
         self.selected_at = None
+        self.locked_target = None
+        self.selected_at = None
         self.rng = np.random.default_rng(42)
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
@@ -58,11 +60,12 @@ class VirtualMarker(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(String, '/yolo_sam/detection', self.on_detection, 1)
         self.create_subscription(Int32, '/target_marker_id', self.on_target, 10)
-        self.create_subscription(Int32, '/virtual_marker/select', self.on_target, 10)
+        self.create_subscription(Int32, '/virtual_marker/select', self.on_select, 10)
         self.preview_pub = self.create_publisher(PointStamped, '/virtual_marker/point', 1)
         self.target_pub = self.create_publisher(PointStamped, '/aruco/target_position', 10)
         self.status_pub = self.create_publisher(String, '/virtual_marker/status', 1)
         self.last_warning = None
+        self.lock_timer = self.create_timer(0.1, self.publish_locked)
         self.get_logger().info('Virtual marker ready; preview mode by default')
 
     def p(self, name):
@@ -74,11 +77,14 @@ class VirtualMarker(Node):
     def on_scan(self, msg):
         self.scans.append(msg)
 
-    def on_target(self, msg):
-        if self.selected_id == msg.data:
-            return
-        self.selected_id = msg.data
+    def on_select(self, msg):
+        self.selected_id == msg.data    
         self.selected_at = self.get_clock().now()
+        self.locked_target = None
+
+    def on_target(self, msg):
+        if msg.data != self.p('marker_id'):
+            self.on_select(msg)
 
     def status(self, valid, reason, **extra):
         self.status_pub.publish(String(data=json.dumps({
@@ -190,8 +196,11 @@ class VirtualMarker(Node):
 
     def on_detection(self, msg):
         test = self.p('test_mode')
-        if not test and self.selected_id != self.p('marker_id'):
-            return
+        if not test:
+            if self.selected_id != self.p('marker_id'):
+                return
+            if self.locked_target is not None:
+                return
         try:
             if not test and not self.p('offset_calibrated'):
                 raise ValueError('Calibrate plane_offset before enabling shared output')
@@ -233,11 +242,13 @@ class VirtualMarker(Node):
             P = O + distance * ray
             if not np.all(np.isfinite(P)):
                 raise ValueError('Nonfinite target position')
-            self.publish_result(P, n, stamp, test)
-            self.status(True, 'preview' if test else 'target',
-                        xyz=P.tolist(), range_m=float(distance), sync_error_s=dt,
-                        plane_inliers=count, plane_offset=self.p('plane_offset'),
-                        calibrated=self.p('offset_calibrated'), marker_id=self.p('marker_id'), stamp_ns=stamp.nanoseconds)
+            if test:
+                self.publish_result(P, n, stamp, True)
+                self.status(True, 'preview', xyz=P.tolist(), stamp_ns=stamp.nanoseconds)
+            else:
+                self.locked_target = (P.copy(), n.copy(), stamp.nanoseconds)
+                self.get_logger().info(f'Virtual MarkerLocked {P.tolist()}')
+                self.publish_locked()
         except (ValueError, KeyError, TypeError, IndexError, TransformException,
                 cv2.error, np.linalg.LinAlgError) as e:
             self.status(False, str(e))
@@ -269,6 +280,7 @@ class VirtualMarker(Node):
             point.header.frame_id = self.p('grasp_frame')
             point.point.x, point.point.y, point.point.z = map(float, ref)
             self.target_pub.publish(point)
+        return ref
 
 
 def main(args=None):

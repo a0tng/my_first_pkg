@@ -240,7 +240,7 @@ class Core(Node):
         self.get_logger().info('Sending navigation goal to target location.')
         nav_action_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         goal_msg = NavigateToPose.Goal()
-        goal_msg.pose = self.list_to_pose_stamped(goal_pose_list)
+        goal_msg.pose = self.list_to_pose_stamped(end_pose_list)
 
         if not nav_action_client.wait_for_server(timeout_sec=10.0):
             self.get_logger().error('Navigation action server not available!')
