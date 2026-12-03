@@ -253,7 +253,7 @@ class VirtualMarker(Node):
                 cv2.error, np.linalg.LinAlgError) as e:
             self.status(False, str(e))
     
-        def publish_locked(self):
+    def publish_locked(self):
 
         if self.locked_target is None:
             return
