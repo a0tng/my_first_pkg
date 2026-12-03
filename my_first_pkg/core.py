@@ -168,7 +168,11 @@ class Core(Node):
         except (ValueError, TypeError):
             self.virtual_status = {}
 
-    def wait_virtual_marker(self, marker_id, since, timeout=20.0):
+        def wait_virtual_marker(
+        self, marker_id, since,
+        timeout=20.0,
+        acquired_since=None
+    ):
 
         deadline = time.monotonic() + timeout
 
@@ -176,21 +180,27 @@ class Core(Node):
 
             data = self.virtual_status
             stamp = data.get('stamp_ns', 0)
+            acquired = data.get('acquired_ns', 0)
+
             age = self.get_clock().now().nanoseconds - stamp
 
             if (
                 data.get('valid') is True
-                and data.get('reason') == 'target'
+                and data.get('locked') is True
                 and data.get('calibrated') is True
                 and data.get('marker_id') == marker_id
                 and stamp >= since
+                and (
+                    acquired_since is None
+                    or acquired >= acquired_since
+                )
                 and 0 <= age <= 1_000_000_000
             ):
-                return True
+                return data.copy()
 
             time.sleep(0.1)
 
-        return False
+        return None
 
     def run_scenario1(self):
         self.scenario_running = True
@@ -565,28 +575,29 @@ class Core(Node):
                     'Virtual Marker ID mismatch'
                 )
 
-            # 5. AI + Virtual Marker 활성화
+                        # 5. Virtual Marker 최초 인식
 
             self.virtual_status = {}
 
-            since = self.get_clock().now().nanoseconds
+            selection_since = self.get_clock().now().nanoseconds
 
             self.virtual_select_pub.publish(
                 Int32(data=target_marker_id)
             )
 
-            self.get_logger().info(
-                'Waiting for YOLO + SAM2 + LiDAR target.'
-            )
-
             if not self.wait_virtual_marker(
                 target_marker_id,
-                since,
-                timeout=20.0
+                selection_since,
+                timeout=20.0,
+                acquired_since=selection_since
             ):
                 raise RuntimeError(
                     'Virtual Marker not detected'
                 )
+
+            self.get_logger().info(
+                'Virtual Marker coordinate locked.'
+            )
 
             # 6. Virtual Marker Parking
 
@@ -624,10 +635,29 @@ class Core(Node):
                     'Fresh grasp target unavailable'
                 )
 
-            # 7. Pick
+                        # 7. 고정 좌표 기준 Pick
+
+            since = self.get_clock().now().nanoseconds
+
+            target = self.wait_virtual_marker(
+                target_marker_id,
+                since,
+                timeout=5.0,
+                acquired_since=selection_since
+            )
+
+            if target is None:
+                raise RuntimeError(
+                    'Locked target TF unavailable'
+                )
+
+            x, y, z = target['grasp_ref']
 
             pick_msg = String()
-            pick_msg.data = f'pick_target:{object_name}'
+
+            pick_msg.data = (
+                f'pick_virtual:{object_name}:{x}:{y}:{z}'
+            )
 
             self.manipulator_event.clear()
 
@@ -636,15 +666,7 @@ class Core(Node):
             if not self.manipulator_event.wait(timeout=30.0):
                 raise RuntimeError('Pick timeout')
 
-            self.get_logger().info(
-                'Pick completed.'
-            )
-
-            # Virtual Marker 비활성화
-
-            self.virtual_select_pub.publish(
-                Int32(data=-1)
-            )
+            self.get_logger().info('Pick completed.')
 
             # 8. End Pose 이동
 
