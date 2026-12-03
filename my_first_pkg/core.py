@@ -109,7 +109,7 @@ class Core(Node):
         thread = threading.Thread(target=target)
         thread.start()
 
-            def set_initial_pose(self):
+    def set_initial_pose(self):
 
         if not self.initial_pose_client.wait_for_service(
             timeout_sec=10.0
