@@ -32,8 +32,8 @@ class InitialPoseNode(BasicNavigator):
 
         start_point.pose.orientation.x = 0.0
         start_point.pose.orientation.y = 0.0
-        start_point.pose.orientation.z = 0.7071
-        start_point.pose.orientation.w = 0.7071
+        start_point.pose.orientation.z = 0.0
+        start_point.pose.orientation.w = 1.0
 
         self.setInitialPose(start_point)
 
