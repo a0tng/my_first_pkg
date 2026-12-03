@@ -141,7 +141,7 @@ class Core(Node):
         pose_msg.pose.orientation.w = pose_list[6]
         return pose_msg
     
-        def virtual_status_callback(self, msg):
+    def virtual_status_callback(self, msg):
         try:
             data = json.loads(msg.data)
             self.virtual_status = (
