@@ -252,7 +252,56 @@ class VirtualMarker(Node):
         except (ValueError, KeyError, TypeError, IndexError, TransformException,
                 cv2.error, np.linalg.LinAlgError) as e:
             self.status(False, str(e))
+    
+        def publish_locked(self):
 
+        if self.locked_target is None:
+            return
+
+        if self.selected_id != self.p('marker_id'):
+            return
+
+        P, n, acquired_ns = self.locked_target
+
+        try:
+            trans = self.tf.lookup_transform(
+                self.p('grasp_frame'),
+                self.p('fixed_frame'),
+                Time()
+            )
+
+            stamp = Time.from_msg(
+                trans.header.stamp
+            )
+
+            age = (
+                self.get_clock().now().nanoseconds
+                - stamp.nanoseconds
+            ) * 1e-9
+
+            if stamp.nanoseconds == 0 or not 0.0 <= age <= 1.0:
+                self.status(False, 'Odometry TF not fresh')
+                return
+
+            ref = self.publish_result(
+                P, n, stamp, False
+            )
+
+            self.status(
+                True,
+                'target',
+                locked=True,
+                xyz=P.tolist(),
+                grasp_ref=ref.tolist(),
+                calibrated=self.p('offset_calibrated'),
+                marker_id=self.p('marker_id'),
+                acquired_ns=acquired_ns,
+                stamp_ns=stamp.nanoseconds
+            )
+
+        except (TransformException, ValueError) as e:
+            self.status(False, str(e))
+    
     def publish_result(self, P, n, stamp, test):
         # ArUco convention: +Z faces the observer, +Y points up.
         z = np.array([n[0], n[1], 0.0])
