@@ -73,10 +73,21 @@ class LlmCmd(Node):
                 f'Invalid scenario: {plan}')
             return
 
-        self.pub.publish(String(data=scenario))
+                if scenario == 'room2':
+            target_class = plan.get('target_class', 'bottle')
+
+            if target_class not in ('bottle', 'cup'):
+                return
+
+            command = f'room2:{target_class}'
+
+        else:
+            command = scenario
+
+        self.pub.publish(String(data=command))
 
         self.get_logger().info(
-            f'Selected scenario: {scenario}')
+            f'Selected scenario: {command}')
         
     def terminal_input(self):
         print('\n=== Robot LLM Terminal ===')
