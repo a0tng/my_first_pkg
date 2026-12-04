@@ -22,6 +22,7 @@
         <geometry>
           <mesh>
             <uri>model://025_mug_textured/textured.dae</uri>
+            <scale> 0.6 0.6 1</scale>
           </mesh>
         </geometry>
       </visual>
@@ -29,6 +30,7 @@
         <geometry>
           <mesh>
             <uri>model://025_mug_textured/textured.dae</uri>
+            <scale> 0.6 0.6 1</scale>
           </mesh>
         </geometry>
         <max_contacts>10</max_contacts>

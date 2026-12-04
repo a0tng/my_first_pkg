@@ -427,7 +427,10 @@ class ManipulatorControl(Node):
 
         self.ctx['object_name'] = object_name
         if command == 'pick_target':
-            sequence = ['1', '2', '3', '4', '5', '6']
+            if object_name == 'object2':
+                sequence = ['1', '2', '3', '4', '6']
+            else:
+                sequence = ['1', '2', '3', '4', '5', '6']
         elif command == 'place_target':
             sequence = ['7','8', '9', '10']
         else:
