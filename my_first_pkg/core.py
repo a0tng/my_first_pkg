@@ -1,4 +1,10 @@
 #ros2 launch my_first_pkg core_node.launch.py
+#ros2 run rqt_image_view rqt_image_view
+
+#ros2 launch turtlebot3_manipulation_bringup hardware.launch.py
+#ros2 run camera_ros camera_node --ros-args \
+#-p format:='RGB888' -p width:=320 -p height:=240 \
+#-p camera_info_url:=file:///home/ung/.ros/camera_info/pi_camera_320x240.yaml
 import threading
 import time
 import json
