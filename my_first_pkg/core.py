@@ -12,7 +12,8 @@ from std_msgs.msg import Bool
 from std_msgs.msg import Int32
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-
+from rcl_interfaces.srv import SetParameters
+from rclpy.parameter import Parameter
 
 class Core(Node):
 
@@ -26,6 +27,12 @@ class Core(Node):
         self.initial_pose_client = self.create_client(
             Trigger,
             '/set_initial_pose'
+        )
+        
+        self.target_class = 'bottle'
+        self.yolo_param_client = self.create_client(
+             SetParameters,
+             '/yolo_sam_detect/set_parameters'
         )
 
         self.target_marker_pub = self.create_publisher(
@@ -76,8 +83,23 @@ class Core(Node):
             GetParameters,
             '/virtual_marker/get_parameters'
         )
+        
+        scenario, sep, target_class = msg.data.strip().partition(':')
 
-        self.selected_scenario = None
+        if scenario == 'room2':
+           target_class = target_class if sep else 'bottle'
+
+        if target_class not in ('bottle', 'cup'):
+           self.get_logger().warn('Invalid target class')
+           return
+
+        self.target_class = target_class
+
+        elif scenario != 'room1' or sep:
+             self.get_logger().warn('Invalid scenario')
+             return
+
+        self.selected_scenario = scenario
         self.scenario_running = False
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
@@ -463,7 +485,33 @@ class Core(Node):
 
             if marker_id != target_marker_id:
                 raise RuntimeError('Virtual Marker ID mismatch')
+           
+            # YOLO 인식 대상 설정
+            if not self.yolo_param_client.wait_for_service(
+               timeout_sec=5.0
+                               ):
+               raise RuntimeError('YOLO unavailable')
 
+               req = SetParameters.Request()
+
+               req.parameters = [
+                   Parameter(
+                      'target_class',
+                       value=self.target_class
+                   ).to_parameter_msg()
+               ]
+
+               response = wait_future(
+                    self.yolo_param_client.call_async(req), 5.0
+               )
+
+            if len(response.results) != 1 or not response.results[0].successful:
+               raise RuntimeError('Target class setting failed')
+
+               self.get_logger().info(
+                    f'Target object: {self.target_class}'
+               )
+             
             # 3. 초기 위치 설정
             if not self.set_initial_pose():
                 raise RuntimeError('Initial pose failed')
