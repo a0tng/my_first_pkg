@@ -93,7 +93,7 @@ class Core(Node):
            self.get_logger().warn('Invalid target class')
            return
 
-        self.target_class = target_class
+           self.target_class = target_class
 
         elif scenario != 'room1' or sep:
              self.get_logger().warn('Invalid scenario')
