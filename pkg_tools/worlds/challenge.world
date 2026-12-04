@@ -1511,9 +1511,9 @@
       </link>
     </model>  
     <include>
-      <uri>model://025_mug_textured</uri>
+      <uri>model://plastic_cup</uri>
       <name>object2</name>
-      <pose>1.35 0.13 0.205 0 0 1.5708</pose>
+      <pose>1.35 0.13 0.210 0 0 0</pose>
     </include>
      <model name='object3'>
       <static>false</static>

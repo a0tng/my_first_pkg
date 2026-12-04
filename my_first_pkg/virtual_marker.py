@@ -199,8 +199,7 @@ class VirtualMarker(Node):
         if not test:
             if self.selected_id != self.p('marker_id'):
                 return
-            if self.locked_target is not None:
-                return
+            
         try:
             if not test and not self.p('offset_calibrated'):
                 raise ValueError('Calibrate plane_offset before enabling shared output')
@@ -219,6 +218,9 @@ class VirtualMarker(Node):
                 raise ValueError('Image too old or clock mismatch')
             if not test and stamp < self.selected_at:
                 raise ValueError('Image predates marker selection')
+            if not test and self.locked_target is not None:
+                if stamp.nanoseconds <= self.locked_target[2]:
+                    return
             if (data['width'], data['height']) != (self.info.width, self.info.height):
                 raise ValueError('CameraInfo and image resolution mismatch')
             u, v = float(data['u']), float(data['v'])
@@ -246,11 +248,16 @@ class VirtualMarker(Node):
                 self.publish_result(P, n, stamp, True)
                 self.status(True, 'preview', xyz=P.tolist(), stamp_ns=stamp.nanoseconds)
             else:
+                first_sample = self.locked_target is None
                 self.locked_target = (P.copy(), n.copy(), stamp.nanoseconds)
-                self.get_logger().info(f'Virtual MarkerLocked {P.tolist()}')
+                if first_sample:
+                    self.get_logger().info(f'Virtual Marker acquired: {P.tolist()}')
                 self.publish_locked()
         except (ValueError, KeyError, TypeError, IndexError, TransformException,
                 cv2.error, np.linalg.LinAlgError) as e:
+            if not test and self.locked_target is not None:
+                self.get_logger().warn(f'Vision update skipped; holding last target: {e}', throttle_duration_sec=2.0)
+                return
             self.status(False, str(e))
     
     def publish_locked(self):
