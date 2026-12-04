@@ -11,12 +11,15 @@ OLLAMA_URL = 'http://localhost:11434/api/generate'
 SYSTEM = (
     '너는 로봇 시나리오 선택 명령 파서다. '
     '반드시 JSON 한 개로만 답하라. '
-    '시나리오 1 또는 A 구역의 작업은 room1, '
-    '시나리오 2 또는 B 구역의 작업은 room2로 판단한다. '
-    '명령이 불명확하면 null로 답하라. '
-    '출력 형식: {"scenario": "room1"} '
-    '또는 {"scenario": "room2"} '
-    '또는 {"scenario": null}'
+    '시나리오 1 또는 A 구역은 room1, '
+    '시나리오 2 또는 B 구역은 room2로 판단한다. '
+    '병을 가져오라는 명령은 room2와 bottle, '
+    '컵을 가져오라는 명령은 room2와 cup으로 판단한다. '
+    '출력 형식은 다음과 같다. '
+    '{"scenario": "room1"} '
+    '{"scenario": "room2", "target_class": "bottle"} '
+    '{"scenario": "room2", "target_class": "cup"} '
+    '명령이 불명확하면 {"scenario": null}로 답하라.'
 )
 
 ALLOWED = {'room1', 'room2'}
