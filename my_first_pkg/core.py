@@ -84,22 +84,7 @@ class Core(Node):
             '/virtual_marker/get_parameters'
         )
         
-        scenario, sep, target_class = msg.data.strip().partition(':')
-
-        if scenario == 'room2':
-           target_class = target_class if sep else 'bottle'
-
-        if target_class not in ('bottle', 'cup'):
-           self.get_logger().warn('Invalid target class')
-           return
-
-           self.target_class = target_class
-
-        elif scenario != 'room1' or sep:
-             self.get_logger().warn('Invalid scenario')
-             return
-
-        self.selected_scenario = scenario
+        self.selected_scenario = None
         self.scenario_running = False
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
