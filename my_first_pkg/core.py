@@ -110,13 +110,32 @@ class Core(Node):
         thread.start()
         
     def set_initial_pose(self):
-        if not self.initial_pose_client.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error('Initial pose service not available')
+
+        if not self.initial_pose_client.wait_for_service(
+            timeout_sec=10.0
+        ):
             return False
-        future = self.initial_pose_client.call_async(Trigger.Request())
+
+        future = self.initial_pose_client.call_async(
+            Trigger.Request()
+        )
+
+        deadline = time.monotonic() + 15.0
+
         while not future.done():
+            if not rclpy.ok():
+                return False
+
+            if time.monotonic() >= deadline:
+                return False
+
             time.sleep(0.1)
-        return future.result().success
+
+        try:
+            return future.result().success
+
+        except Exception:
+            return False
 
     def parking_callback(self, msg: Bool):
         if msg.data:
