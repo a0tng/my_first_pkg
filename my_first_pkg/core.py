@@ -489,28 +489,28 @@ class Core(Node):
             # YOLO 인식 대상 설정
             if not self.yolo_param_client.wait_for_service(
                timeout_sec=5.0
-                               ):
+            ):
                raise RuntimeError('YOLO unavailable')
 
-               req = SetParameters.Request()
+            req = SetParameters.Request()
 
-               req.parameters = [
+            req.parameters = [
                    Parameter(
                       'target_class',
                        value=self.target_class
                    ).to_parameter_msg()
-               ]
+            ]
 
-               response = wait_future(
+            response = wait_future(
                     self.yolo_param_client.call_async(req), 5.0
-               )
+            )
 
             if len(response.results) != 1 or not response.results[0].successful:
                raise RuntimeError('Target class setting failed')
 
-               self.get_logger().info(
+            self.get_logger().info(
                     f'Target object: {self.target_class}'
-               )
+            )
              
             # 3. 초기 위치 설정
             if not self.set_initial_pose():
