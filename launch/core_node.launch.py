@@ -28,7 +28,7 @@ def generate_launch_description():
 
     scenario2_arg = DeclareLaunchArgument(
         'enable_scenario2',
-        default_value='false',
+        default_value='true',
     )
 
     enable_scenario2 = LaunchConfiguration('enable_scenario2')  
@@ -99,6 +99,7 @@ def generate_launch_description():
             package='my_first_pkg',
             executable='core',
             name='core',
+            output='screen',
             parameters=[
                 scenario_yaml,
             ]
@@ -107,6 +108,7 @@ def generate_launch_description():
     launch_llm = Node(
         package='my_first_pkg',
         executable='llm_cmd',
+        prefix='gnome-terminal --wait --',
         output='screen',
     )
 
@@ -130,8 +132,8 @@ def generate_launch_description():
             'camera_info_topic': '/camera/camera_info',
             'camera_frame': 'camera_rgb_frame',
             'marker_id': 200,
-            'test_mode': True,
-            'offset_calibrated': False,
+            'test_mode': False,
+            'offset_calibrated': True,
             'plane_offset': 0.0,
             'use_sim_time': False,
         }],

@@ -185,7 +185,10 @@ class ArUcoParking(Node):
             if self.is_sequence_finished:
                 self.get_logger().info('Finished align direction sequence')
                 self.is_sequence_finished = False
-                self.current_parking_sequence = self.ParkingSequence.move_nearby_parking_lot.value
+                if self.target_marker_id == 200:
+                    self.current_parking_sequence = self.ParkingSequence.parking.value
+                else:
+                    self.current_parking_sequence = self.ParkingSequence.move_nearby_parking_lot.value
 
         elif self.current_parking_sequence == self.ParkingSequence.move_nearby_parking_lot.value:
             self.is_sequence_finished = self.seq_move_nearby_parking_lot()
@@ -429,9 +432,10 @@ class ArUcoParking(Node):
     def get_2D_marker_pose(self):
         try:
             trans = self.tf_buffer.lookup_transform(
-                'base_link', self.marker_frame, rclpy.time.Time().to_msg())
-        except Exception:
-            return
+                'base_link', self.marker_frame, rclpy.time.Time())
+        except Exception as e:
+            self.get_logger().warn(f'Marker TF error: {e}', throttle_duration_sec=2.0)
+            return None
 
         if self.target_marker_id == 200:
             stamp = trans.header.stamp
