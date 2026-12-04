@@ -96,7 +96,22 @@ class Core(Node):
                 'A scenario is already running.')
             return
 
-        self.selected_scenario = msg.data.strip()
+        scenario, sep, target_class = msg.data.strip().partition(':')
+
+        if scenario == 'room2':
+            target_class = target_class if sep else 'bottle'
+
+            if target_class not in ('bottle', 'cup'):
+                self.get_logger().warn('Invalid target class')
+                return
+
+            self.target_class = target_class
+
+        elif scenario != 'room1' or sep:
+            self.get_logger().warn('Invalid scenario')
+            return
+
+        self.selected_scenario = scenario
 
         if self.selected_scenario == 'room1':
             target = self.run_scenario1
