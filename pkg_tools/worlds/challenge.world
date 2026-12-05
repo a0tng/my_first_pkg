@@ -1518,7 +1518,7 @@
      <include>
       <uri>model://water_bottle</uri>
       <name>object3</name>
-      <pose>1.33 -0.13 0.201 0 0 1.5708</pose>
+      <pose>1.35 -0.13 0.2662 0 0 0</pose>
     </include>  
      <model name='object4'>
       <static>false</static>
