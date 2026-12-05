@@ -181,7 +181,7 @@ def approach1_position(ctx):
     pp = Pose()
     pp.position.x = target.point.x + 0.02
     pp.position.y = target.point.y
-    pp.position.z = target.point.z + 0.18
+    pp.position.z = target.point.z + 0.15
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
