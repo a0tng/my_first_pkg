@@ -4,7 +4,8 @@ import json
 from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateToPose, BackUp
+from action_msgs.msg import GoalStatus
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -88,7 +89,8 @@ class Core(Node):
         self.scenario_running = False
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
-
+        self.backup_client = ActionClient(self, BackUp, '/backup')
+        
     def scenario_callback(self, msg: String):
 
         if self.scenario_running:
@@ -220,6 +222,52 @@ class Core(Node):
             time.sleep(0.1)
 
         return None
+        
+    def safe_backup(self):
+
+        def wait_future(future, timeout):
+            deadline = time.monotonic() + timeout
+            while not future.done():
+                if not rclpy.ok() or time.monotonic() >= deadline:
+                    raise RuntimeError('Backup timeout')
+                time.sleep(0.1)
+            return future.result()
+
+        if not self.backup_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError('Backup server unavailable')
+
+        goal = BackUp.Goal()
+        goal.target.x = -0.25
+        goal.speed = 0.05
+        goal.time_allowance.sec = 10
+
+        self.get_logger().info('Starting safe backup.')
+
+        future = self.backup_client.send_goal_async(goal)
+
+        try:
+            handle = wait_future(future, 5.0)
+        except RuntimeError:
+            def cancel_late(f):
+                h = f.result()
+                if h and h.accepted:
+                    h.cancel_goal_async()
+            future.add_done_callback(cancel_late)
+            raise
+
+        if not handle.accepted:
+            raise RuntimeError('Backup rejected')
+
+        try:
+            result = wait_future(handle.get_result_async(), 15.0)
+        except RuntimeError:
+            handle.cancel_goal_async()
+            raise
+
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            raise RuntimeError('Backup failed')
+
+        self.get_logger().info('Safe backup completed.')
     
     def run_scenario1(self):
         self.scenario_running = True
@@ -311,6 +359,14 @@ class Core(Node):
             return
 
         self.get_logger().info('Pick completed.')
+
+        try:
+            self.safe_backup()
+        except Exception as e:
+            self.get_logger().error(str(e))
+            self.get_logger().error(
+                'Check robot state before restarting Core.')
+            return
 
         # 5. C 위치 이동
         self.get_logger().info('Sending navigation goal to C.')
@@ -608,6 +664,11 @@ class Core(Node):
             self.virtual_select_pub.publish(
                 Int32(data=-1)
             )
+
+            self.safe_backup()
+
+            # 8. C 위치 이동
+            navigate(end_pose_list, 'C')
 
             # 8. C 위치 이동
             navigate(end_pose_list, 'C')
