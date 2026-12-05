@@ -8,20 +8,17 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 OLLAMA_URL = 'http://localhost:11434/api/generate'
-SYSTEM = (
-    '너는 로봇 물체 선택 명령 파서다. '
-    '반드시 JSON 한 개로만 답하라. '
-    '왼쪽 블럭 또는 왼쪽 블록은 room1, '
-    '컵 또는 cup은 room2, '
-    '병 또는 보틀 또는 bottle은 room3, '
-    '오른쪽 블럭 또는 오른쪽 블록은 room4로 판단한다. '
-    '출력 형식은 다음과 같다. '
-    '{"scenario": "room1"} '
-    '{"scenario": "room2"} '
-    '{"scenario": "room3"} '
-    '{"scenario": "room4"} '
-    '명령이 불명확하면 {"scenario": null}로 답하라.'
-)
+SYSTEM = """
+Select one robot scenario based on the user command.
+Return only JSON.
+
+왼쪽 블럭 잡아라 -> {"scenario": "room1"}
+컵 잡아라 -> {"scenario": "room2"}
+병 잡아라 -> {"scenario": "room3"}
+오른쪽 블럭 잡아라 -> {"scenario": "room4"}
+
+Unknown command -> {"scenario": null}
+"""
 
 ALLOWED = {'room1', 'room2', 'room3', 'room4'}
 
@@ -55,9 +52,14 @@ class LlmCmd(Node):
         self.get_logger().info('llm_cmd ready — Ollama가 떠 있어야 한다')
 
     def on_cmd(self, msg):
-        payload = {'model': self.get_parameter('model').value,
-                   'prompt': SYSTEM + '\n명령: ' + msg.data,
-                   'format': 'json', 'stream': False}
+        payload = {
+            'model': self.get_parameter('model').value,
+            'system': SYSTEM,
+            'prompt': msg.data,
+            'format': 'json',
+            'stream': False,
+            'options': {'temperature': 0}
+        }
         try:
             res = requests.post(OLLAMA_URL, json=payload, timeout=30)
             plan = json.loads(res.json()['response'])
