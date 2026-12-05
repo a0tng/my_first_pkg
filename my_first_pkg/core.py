@@ -223,6 +223,178 @@ class Core(Node):
 
         return None
 
+    def navigate(self, pose_list):
+    
+                nav_node = rclpy.create_node(
+                    'scenario2_navigation',
+                    use_global_arguments=False,
+                    parameter_overrides=[
+                        Parameter('use_sim_time', value=True)
+                    ]
+                )
+    
+                nav_client = ActionClient(
+                    nav_node,
+                    NavigateToPose,
+                    '/navigate_to_pose'
+                )
+    
+                state_client = nav_node.create_client(
+                    GetState,
+                    '/bt_navigator/get_state'
+                )
+    
+                tf_buffer = Buffer(node=nav_node)
+    
+                tf_listener = TransformListener(
+                    tf_buffer,
+                    nav_node,
+                    spin_thread=False
+                )
+    
+                executor = SingleThreadedExecutor()
+    
+                executor.add_node(nav_node)
+    
+                def wait_future(future, timeout):
+    
+                    deadline = time.monotonic() + timeout
+    
+                    while rclpy.ok() and not future.done():
+    
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                'Future timeout'
+                            )
+    
+                        executor.spin_once(timeout_sec=0.1)
+    
+                    if not rclpy.ok():
+                        raise RuntimeError('ROS shutdown')
+    
+                    return future.result()
+    
+                try:
+    
+                    # 1. Nav2 활성화 확인
+    
+                    deadline = time.monotonic() + 30.0
+    
+                    while rclpy.ok():
+    
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                'Nav2 activation timeout'
+                            )
+    
+                        if not state_client.wait_for_service(
+                            timeout_sec=1.0
+                        ):
+                            continue
+    
+                        state = wait_future(
+                            state_client.call_async(
+                                GetState.Request()
+                            ),
+                            3.0
+                        )
+    
+                        if state.current_state.label == 'active':
+                            break
+    
+                        executor.spin_once(timeout_sec=0.1)
+    
+                    # 2. TF 연결 확인
+    
+                    deadline = time.monotonic() + 15.0
+    
+                    while not tf_buffer.can_transform(
+                        'map',
+                        'base_link',
+                        rclpy.time.Time()
+                    ):
+    
+                        if not rclpy.ok():
+                            raise RuntimeError('ROS shutdown')
+    
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                'Map to base_link TF unavailable'
+                            )
+    
+                        executor.spin_once(timeout_sec=0.1)
+    
+                    # 3. Navigation 서버 확인
+    
+                    if not nav_client.wait_for_server(
+                        timeout_sec=10.0
+                    ):
+                        raise RuntimeError(
+                            'Navigation server unavailable'
+                        )
+    
+                    # 4. Goal 전달
+    
+                    goal_msg = NavigateToPose.Goal()
+    
+                    goal_msg.pose = self.list_to_pose_stamped(
+                        pose_list
+                    )
+    
+                    goal_handle = wait_future(
+                        nav_client.send_goal_async(goal_msg),
+                        10.0
+                    )
+    
+                    if not goal_handle.accepted:
+                        raise RuntimeError(
+                            'Navigation goal rejected'
+                        )
+    
+                    # 5. Navigation 완료 대기
+    
+                    result_future = goal_handle.get_result_async()
+    
+                    try:
+    
+                        result = wait_future(
+                            result_future,
+                            120.0
+                        )
+    
+                    except RuntimeError:
+    
+                        if rclpy.ok():
+                            wait_future(
+                                goal_handle.cancel_goal_async(),
+                                5.0
+                            )
+    
+                            wait_future(
+                                result_future,
+                                5.0
+                            )
+    
+                        raise
+    
+                    if result.status != GoalStatus.STATUS_SUCCEEDED:
+    
+                        raise RuntimeError(
+                            f'Navigation failed: {result.status}'
+                        )
+    
+                    self.get_logger().info(
+                        'Navigation completed.'
+                    )
+    
+                finally:
+    
+                    executor.remove_node(nav_node)
+                    executor.shutdown()
+    
+                    nav_client.destroy()
+                    nav_node.destroy_node()
+
     def run_scenario1(self):
         self.scenario_running = True
 
@@ -322,7 +494,15 @@ class Core(Node):
             self.scenario_running = False
             return
         self.get_logger().info('Manipulator place_target completed.')
+        self.get_logger().info('Returning to origin.')
 
+        try:
+            self.navigate( [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        except Exception as e:
+            self.get_logger().error(f'Return failed: {e}')
+            return
+        
+        self.get_logger().info('Origin reached.')
         self.get_logger().info('Scenario completed.')
         self.scenario_running = False
 
@@ -335,177 +515,7 @@ class Core(Node):
         parking_started = False
 
         # Nav2 이동 함수
-        def navigate(pose_list):
-
-            nav_node = rclpy.create_node(
-                'scenario2_navigation',
-                use_global_arguments=False,
-                parameter_overrides=[
-                    Parameter('use_sim_time', value=True)
-                ]
-            )
-
-            nav_client = ActionClient(
-                nav_node,
-                NavigateToPose,
-                '/navigate_to_pose'
-            )
-
-            state_client = nav_node.create_client(
-                GetState,
-                '/bt_navigator/get_state'
-            )
-
-            tf_buffer = Buffer(node=nav_node)
-
-            tf_listener = TransformListener(
-                tf_buffer,
-                nav_node,
-                spin_thread=False
-            )
-
-            executor = SingleThreadedExecutor()
-
-            executor.add_node(nav_node)
-
-            def wait_future(future, timeout):
-
-                deadline = time.monotonic() + timeout
-
-                while rclpy.ok() and not future.done():
-
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            'Future timeout'
-                        )
-
-                    executor.spin_once(timeout_sec=0.1)
-
-                if not rclpy.ok():
-                    raise RuntimeError('ROS shutdown')
-
-                return future.result()
-
-            try:
-
-                # 1. Nav2 활성화 확인
-
-                deadline = time.monotonic() + 30.0
-
-                while rclpy.ok():
-
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            'Nav2 activation timeout'
-                        )
-
-                    if not state_client.wait_for_service(
-                        timeout_sec=1.0
-                    ):
-                        continue
-
-                    state = wait_future(
-                        state_client.call_async(
-                            GetState.Request()
-                        ),
-                        3.0
-                    )
-
-                    if state.current_state.label == 'active':
-                        break
-
-                    executor.spin_once(timeout_sec=0.1)
-
-                # 2. TF 연결 확인
-
-                deadline = time.monotonic() + 15.0
-
-                while not tf_buffer.can_transform(
-                    'map',
-                    'base_link',
-                    rclpy.time.Time()
-                ):
-
-                    if not rclpy.ok():
-                        raise RuntimeError('ROS shutdown')
-
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            'Map to base_link TF unavailable'
-                        )
-
-                    executor.spin_once(timeout_sec=0.1)
-
-                # 3. Navigation 서버 확인
-
-                if not nav_client.wait_for_server(
-                    timeout_sec=10.0
-                ):
-                    raise RuntimeError(
-                        'Navigation server unavailable'
-                    )
-
-                # 4. Goal 전달
-
-                goal_msg = NavigateToPose.Goal()
-
-                goal_msg.pose = self.list_to_pose_stamped(
-                    pose_list
-                )
-
-                goal_handle = wait_future(
-                    nav_client.send_goal_async(goal_msg),
-                    10.0
-                )
-
-                if not goal_handle.accepted:
-                    raise RuntimeError(
-                        'Navigation goal rejected'
-                    )
-
-                # 5. Navigation 완료 대기
-
-                result_future = goal_handle.get_result_async()
-
-                try:
-
-                    result = wait_future(
-                        result_future,
-                        120.0
-                    )
-
-                except RuntimeError:
-
-                    if rclpy.ok():
-                        wait_future(
-                            goal_handle.cancel_goal_async(),
-                            5.0
-                        )
-
-                        wait_future(
-                            result_future,
-                            5.0
-                        )
-
-                    raise
-
-                if result.status != GoalStatus.STATUS_SUCCEEDED:
-
-                    raise RuntimeError(
-                        f'Navigation failed: {result.status}'
-                    )
-
-                self.get_logger().info(
-                    'Navigation completed.'
-                )
-
-            finally:
-
-                executor.remove_node(nav_node)
-                executor.shutdown()
-
-                nav_client.destroy()
-                nav_node.destroy_node()
+        
         try:
 
                         # 1. YAML 파라미터 불러오기
@@ -584,7 +594,7 @@ class Core(Node):
 
             motion_started = True
 
-            navigate(goal_pose_list)
+            self.navigate(goal_pose_list)
 
             motion_started = False
 
@@ -727,7 +737,7 @@ class Core(Node):
                 'Moving to end pose.'
             )
 
-            navigate(end_pose_list)
+            self.navigate(end_pose_list)
 
             self.get_logger().info(
                 'End pose reached.'
@@ -772,6 +782,10 @@ class Core(Node):
             self.get_logger().info(
                 'Place completed.'
             )
+            
+            self.get_logger().info('Returning to origin.')       
+            self.navigate( [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+            self.get_logger().info('Origin reached.')
 
             # 11. 시나리오 종료
 
