@@ -74,7 +74,7 @@ class LlmCmd(Node):
             return
 
         if scenario == 'room2':
-            target_class = plan.get('target_class', 'bottle')
+            target_class = plan.get('target_class', 'cup')
 
             if target_class not in ('bottle', 'cup'):
                 return
