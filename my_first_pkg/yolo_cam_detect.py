@@ -108,6 +108,7 @@ class YoloSamDetect(Node):
         # 1. YOLO Detection
         results = self.yolo(
             frame,
+            imgsz=960,
             conf=self.get_parameter('conf').value,
             verbose=False
         )
