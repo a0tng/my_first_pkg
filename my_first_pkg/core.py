@@ -237,7 +237,7 @@ class Core(Node):
             raise RuntimeError('Backup server unavailable')
 
         goal = BackUp.Goal()
-        goal.target.x = -0.25
+        goal.target.x = -0.1
         goal.speed = 0.05
         goal.time_allowance.sec = 10
 
@@ -666,9 +666,6 @@ class Core(Node):
             )
 
             self.safe_backup()
-
-            # 8. C 위치 이동
-            navigate(end_pose_list, 'C')
 
             # 8. C 위치 이동
             navigate(end_pose_list, 'C')
