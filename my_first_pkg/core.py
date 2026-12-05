@@ -419,6 +419,13 @@ class Core(Node):
             self.scenario_running = False
             return
 
+        try:
+            self.navigate(goal_pose_list)
+        except Exception as e:
+            self.get_logger().error(str(e))
+            self.scenario_running = False
+            return
+
         marker_msg = Int32()
         marker_msg.data = target_marker_id
         self.parking_event.clear()

@@ -13,7 +13,7 @@ from moveit.planning import MoveItPy
 from moveit.core.robot_state import RobotState
 from geometry_msgs.msg import PoseStamped, Pose
 from geometry_msgs.msg import PointStamped
-from moveit_msgs.msg import Constraints, PositionConstraint, CollisionObject
+from moveit_msgs.msg import Constraints, PositionConstraint, CollisionObject, JointConstraint
 from shape_msgs.msg import SolidPrimitive
 from my_first_pkg import kit_moveit_config
 from linkattacher_msgs.srv import AttachLink, DetachLink
@@ -261,6 +261,13 @@ def approach1_position(ctx):
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
     c.position_constraints.append(pc)
+    jc = JointConstraint()
+    jc.joint_name = 'joint4'
+    jc.position = math.radians(-22)
+    jc.tolerance_above = math.radians(4)
+    jc.tolerance_below = math.radians(4)
+    jc.weight = 1.0
+    c.joint_constraints.append(jc)
     arm.set_start_state_to_current_state()
     arm.set_goal_state(motion_plan_constraints=[c])
     plan_exec(robot, arm, '4 position-only')
@@ -300,6 +307,13 @@ def approach2_position(ctx):
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
     c.position_constraints.append(pc)
+    jc = JointConstraint()
+    jc.joint_name = 'joint4'
+    jc.position = math.radians(-22)
+    jc.tolerance_above = math.radians(4)
+    jc.tolerance_below = math.radians(4)
+    jc.weight = 1.0
+    c.joint_constraints.append(jc)
     arm.set_start_state_to_current_state()
     arm.set_goal_state(motion_plan_constraints=[c])
     plan_exec(robot, arm, '4 position-only')
