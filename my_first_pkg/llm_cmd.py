@@ -9,20 +9,21 @@ from std_msgs.msg import String
 
 OLLAMA_URL = 'http://localhost:11434/api/generate'
 SYSTEM = (
-    '너는 로봇 시나리오 선택 명령 파서다. '
+    '너는 로봇 물체 선택 명령 파서다. '
     '반드시 JSON 한 개로만 답하라. '
-    '시나리오 1 또는 A 구역은 room1, '
-    '시나리오 2 또는 B 구역은 room2로 판단한다. '
-    '병을 가져오라는 명령은 room2와 bottle, '
-    '컵을 가져오라는 명령은 room2와 cup으로 판단한다. '
+    '왼쪽 블럭 또는 왼쪽 블록은 room1, '
+    '컵 또는 cup은 room2, '
+    '병 또는 보틀 또는 bottle은 room3, '
+    '오른쪽 블럭 또는 오른쪽 블록은 room4로 판단한다. '
     '출력 형식은 다음과 같다. '
     '{"scenario": "room1"} '
-    '{"scenario": "room2", "target_class": "bottle"} '
-    '{"scenario": "room2", "target_class": "cup"} '
+    '{"scenario": "room2"} '
+    '{"scenario": "room3"} '
+    '{"scenario": "room4"} '
     '명령이 불명확하면 {"scenario": null}로 답하라.'
 )
 
-ALLOWED = {'room1', 'room2'}
+ALLOWED = {'room1', 'room2', 'room3', 'room4'}
 
 def start_ollama():
     try:
@@ -73,21 +74,10 @@ class LlmCmd(Node):
                 f'Invalid scenario: {plan}')
             return
 
-        if scenario == 'room2':
-            target_class = plan.get('target_class', 'cup')
-
-            if target_class not in ('bottle', 'cup'):
-                return
-
-            command = f'room2:{target_class}'
-
-        else:
-            command = scenario
-
-        self.pub.publish(String(data=command))
+        self.pub.publish(String(data=scenario))
 
         self.get_logger().info(
-            f'Selected scenario: {command}')
+            f'Selected scenario: {scenario}')
         
     def terminal_input(self):
         print('\n=== Robot LLM Terminal ===')
