@@ -24,6 +24,7 @@ from rclpy.parameter import Parameter
 from action_msgs.msg import GoalStatus
 from lifecycle_msgs.srv import GetState
 from tf2_ros import Buffer, TransformListener
+from rcl_interfaces.srv import SetParameters
 
 class Core(Node):
 
@@ -37,6 +38,13 @@ class Core(Node):
         self.initial_pose_client = self.create_client(
             Trigger,
             '/set_initial_pose'
+        )
+        
+        self.target_class = 'cup'
+
+        self.yolo_param_client = self.create_client(
+            SetParameters,
+            '/yolo_sam_detect/set_parameters'
         )
 
         self.target_marker_pub = self.create_publisher(
@@ -94,24 +102,40 @@ class Core(Node):
         self.manipulator_event = threading.Event()
 
     def scenario_callback(self, msg: String):
+
         if self.scenario_running:
             self.get_logger().info(
                 'A scenario is already running.')
             return
 
-        self.selected_scenario = msg.data.strip() 
+        scenario, sep, target_class = msg.data.strip().partition(':')
 
-        if self.selected_scenario == 'room1':
+        if scenario == 'room2':
+            target_class = target_class if sep else 'cup'
+
+            if target_class not in ('bottle', 'cup'):
+                self.get_logger().warn('Invalid target class')
+                return
+
+            self.target_class = target_class
+
+        elif scenario != 'room1' or sep:
+            self.get_logger().warn('Invalid scenario')
+            return
+
+        self.selected_scenario = scenario
+
+        if scenario == 'room1':
             target = self.run_scenario1
 
-        elif self.selected_scenario == 'room2':
+        elif scenario == 'room2':
             target = self.run_scenario2
-        else:
-            self.get_logger().warn('Invalid scenario.')
-            return
-        
+
         self.scenario_running = True
-        self.get_logger().info(f'Selected scenario: {self.selected_scenario}')
+
+        self.get_logger().info(
+            f'Selected scenario: {msg.data}')
+
         thread = threading.Thread(target=target)
         thread.start()
 
@@ -489,24 +513,74 @@ class Core(Node):
                 nav_node.destroy_node()
         try:
 
-            # 1. YAML 파라미터 불러오기
+                        # 1. YAML 파라미터 불러오기
 
             prefix = 'scenario.room2.'
 
             target_marker_id = self.get_parameter(
                 prefix + 'target_marker_id').value
 
-            object_name = self.get_parameter(
-                prefix + 'object_name').value
+            object_name = {
+                'cup': 'object2',
+                'bottle': 'object3'
+            }[self.target_class]
 
             goal_marker_id = self.get_parameter(
                 prefix + 'goal_marker_id').value
 
+            pose_prefix = (
+                'scenario.room3.'
+                if self.target_class == 'bottle'
+                else 'scenario.room2.'
+            )
+
             goal_pose_list = self.get_parameter(
-                prefix + 'goal_pose').value
+                pose_prefix + 'goal_pose').value
 
             end_pose_list = self.get_parameter(
                 prefix + 'end_pose').value
+
+            # YOLO 인식 대상 설정
+
+            if not self.yolo_param_client.wait_for_service(
+                timeout_sec=5.0
+            ):
+                raise RuntimeError('YOLO unavailable')
+
+            req = SetParameters.Request()
+
+            req.parameters = [
+                Parameter(
+                    'target_class',
+                    value=self.target_class
+                ).to_parameter_msg()
+            ]
+
+            future = self.yolo_param_client.call_async(req)
+
+            deadline = time.monotonic() + 5.0
+
+            while not future.done():
+
+                if (
+                    not rclpy.ok()
+                    or time.monotonic() >= deadline
+                ):
+                    raise RuntimeError('YOLO parameter timeout')
+
+                time.sleep(0.1)
+
+            response = future.result()
+
+            if (
+                len(response.results) != 1
+                or not response.results[0].successful
+            ):
+                raise RuntimeError('Target class setting failed')
+
+            self.get_logger().info(
+                f'Target: {self.target_class}, Model: {object_name}'
+            )
 
             # 2. 초기 자세 설정
 
