@@ -30,7 +30,7 @@ class YoloSamDetect(Node):
             'image_topic',
             '/pi_camera/image_raw/compressed'
         )
-        self.declare_parameter('conf', 0.25)
+        self.declare_parameter('conf', 0.15)
         self.declare_parameter('target_class', '')
         self.declare_parameter('yolo_model', 'yolov8n.pt')
         self.declare_parameter('sam_model', 'sam2.1_t.pt')
@@ -108,8 +108,15 @@ class YoloSamDetect(Node):
         # 1. YOLO Detection
         results = self.yolo(
             frame,
+            imgsz=960,
             conf=self.get_parameter('conf').value,
             verbose=False
+        )
+
+        self.get_logger().info(
+            str([(self.yolo.names[int(b.cls.item())], 
+                 round(float(b.conf.item()), 3))
+                 for b in results[0].boxes]), throttle_duration_sec=1.0
         )
 
         candidates = []

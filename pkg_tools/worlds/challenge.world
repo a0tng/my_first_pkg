@@ -1460,14 +1460,14 @@
     </model>
     <model name='object1'>
       <static>false</static>
-      <pose>1.33 0.39 0.225 0 0 0</pose>
+      <pose>1.33 0.39 0.250 0 0 0</pose>
       <link name='link'>
         <gravity>true</gravity>
         <inertial>
           <mass>0.02</mass>
           <inertia>
-            <ixx>0.000003</ixx>
-            <iyy>0.000003</iyy>
+            <ixx>0.000001817</ixx>
+            <iyy>0.000001817</iyy>
             <izz>0.000003</izz>
             <ixy>0</ixy>
             <ixz>0</ixz>
@@ -1522,14 +1522,14 @@
     </include>  
      <model name='object4'>
       <static>false</static>
-      <pose>1.33 -0.39 0.225 0 0 0</pose>
+      <pose>1.33 -0.39 0.250 0 0 0</pose>
       <link name='link'>
         <gravity>true</gravity>
         <inertial>
           <mass>0.02</mass>
           <inertia>
-            <ixx>0.000003</ixx>
-            <iyy>0.000003</iyy>
+            <ixx>0.000001817</ixx>
+            <iyy>0.000001817</iyy>
             <izz>0.000003</izz>
             <ixy>0</ixy>
             <ixz>0</ixz>

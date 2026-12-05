@@ -7,8 +7,8 @@
       <inertial>
         <mass>0.02</mass>
         <inertia>
-          <ixx>0.00032</ixx>
-          <iyy>0.00032</iyy>
+          <ixx>0.000032</ixx>
+          <iyy>0.000032</iyy>
           <izz>0.0000074</izz>
         </inertia>
       </inertial>

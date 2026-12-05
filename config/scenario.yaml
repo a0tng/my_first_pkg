@@ -11,13 +11,13 @@ core:
       room2:
         target_marker_id: 200
         object_name: object2
-        goal_pose: [0.85, 0.13, 0.0, 0.0, 0.0, 0.0, 1.0]
+        goal_pose: [0.75, 0.13, 0.0, 0.0, 0.0, 0.0, 1.0]
         goal_marker_id: 5
         end_pose: [-1.0, 1.0, 0.0, 0.0, 0.0, 0.9239, 0.3827]
       room3:
         target_marker_id: 200
         object_name: object3
-        goal_pose: [0.85, -0.13, 0.0, 0.0, 0.0, 0.0, 1.0]
+        goal_pose: [0.75, -0.13, 0.0, 0.0, 0.0, 0.0, 1.0]
         goal_marker_id: 6
         end_pose: [-1.0, -1.0, 0.0, 0.0, 0.0, -0.9239, 0.3827]
       room4:
