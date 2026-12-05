@@ -108,33 +108,28 @@ class Core(Node):
                 'A scenario is already running.')
             return
 
-        scenario, sep, target_class = msg.data.strip().partition(':')
+        scenario = msg.data.strip()
 
-        if scenario == 'room2':
-            target_class = target_class if sep else 'cup'
+        if scenario in ('room1', 'room4'):
+            target = self.run_scenario1
 
-            if target_class not in ('bottle', 'cup'):
-                self.get_logger().warn('Invalid target class')
-                return
+        elif scenario in ('room2', 'room3'):
+            self.target_class = {
+                'room2': 'cup',
+                'room3': 'bottle'
+            }[scenario]
 
-            self.target_class = target_class
+            target = self.run_scenario2
 
-        elif scenario != 'room1' or sep:
+        else:
             self.get_logger().warn('Invalid scenario')
             return
 
         self.selected_scenario = scenario
-
-        if scenario == 'room1':
-            target = self.run_scenario1
-
-        elif scenario == 'room2':
-            target = self.run_scenario2
-
         self.scenario_running = True
 
         self.get_logger().info(
-            f'Selected scenario: {msg.data}')
+            f'Selected scenario: {scenario}')
 
         thread = threading.Thread(target=target)
         thread.start()
@@ -515,27 +510,19 @@ class Core(Node):
 
                         # 1. YAML 파라미터 불러오기
 
-            prefix = 'scenario.room2.'
+            prefix = f'scenario.{self.selected_scenario}.'
 
             target_marker_id = self.get_parameter(
                 prefix + 'target_marker_id').value
 
-            object_name = {
-                'cup': 'object2',
-                'bottle': 'object3'
-            }[self.target_class]
+            object_name = self.get_parameter(
+                prefix + 'object_name').value
 
             goal_marker_id = self.get_parameter(
                 prefix + 'goal_marker_id').value
 
-            pose_prefix = (
-                'scenario.room3.'
-                if self.target_class == 'bottle'
-                else 'scenario.room2.'
-            )
-
             goal_pose_list = self.get_parameter(
-                pose_prefix + 'goal_pose').value
+                prefix + 'goal_pose').value
 
             end_pose_list = self.get_parameter(
                 prefix + 'end_pose').value
