@@ -46,11 +46,6 @@ class ArUcoTracker(Node):
 
         dict_id = getattr(cv2.aruco, self.marker_dict_id)
         self.marker_dict = cv2.aruco.getPredefinedDictionary(dict_id)
-        if hasattr(cv2.aruco, 'DetectorParameters_create'):
-            self.ar_param = cv2.aruco.DetectorParameters_create()
-        else:
-            self.ar_param = cv2.aruco.DetectorParameters()
-        
         
         if hasattr(cv2.aruco, 'DetectorParameters_create'):
             self.ar_param = cv2.aruco.DetectorParameters_create()

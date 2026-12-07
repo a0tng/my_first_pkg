@@ -763,7 +763,7 @@ class Core(Node):
 
         self.manipulator_pub.publish(msg)
 
-       if (not self.manipulator_event.wait(timeout=60.0) or not self.manipulator_result):
+        if not self.manipulator_event.wait(timeout=60.0):
             raise RuntimeError(
                 'Manipulator completion unknown. Stop base motion.'
             )

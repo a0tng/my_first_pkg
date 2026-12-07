@@ -33,7 +33,7 @@ class ArUcoParking(Node):
     
     OBJECT_OFFSET = 0.08
 
-    POSITION_TOLERANCE = 0.04
+    POSITION_TOLERANCE = 0.025
     ANGLE_TOLERANCE = 0.15
 
     LINEAR_SPEED = 0.10
