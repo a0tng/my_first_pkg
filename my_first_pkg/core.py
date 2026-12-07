@@ -558,9 +558,35 @@ class Core(Node):
 
         return self.motion_result
 
+    
     def safe_forward(self):
 
-        return self.timed_motion(True)
+        before = self.get_base_xy()
+
+        ok = self.timed_motion(True)
+
+        after = self.get_base_xy()
+
+        if before is not None and after is not None:
+
+            distance = (
+                (after[0] - before[0]) ** 2
+                + (after[1] - before[1]) ** 2
+            ) ** 0.5
+
+            self.get_logger().info(
+                f'Forward displacement: '
+                f'{distance * 100:.1f} cm '
+                f'(nominal: 6.0 cm)'
+            )
+
+        else:
+
+            self.get_logger().warn(
+                'Forward displacement unavailable'
+            )
+
+        return ok
 
     def safe_backup(self):
 
