@@ -30,15 +30,17 @@ class ArUcoParking(Node):
     PARKING_TIMEOUT = 15.0
     PARKING_DISTANCE = 0.24
     LOCK_TIMEOUT = 20.0
+    
+    OBJECT_OFFSET = 0.08
 
-    POSITION_TOLERANCE = 0.025
+    POSITION_TOLERANCE = 0.04
     ANGLE_TOLERANCE = 0.15
 
     LINEAR_SPEED = 0.10
     ANGULAR_SPEED = 0.5
 
-    FORWARD_SPEED = 0.02
-    FORWARD_TIME = 1.5
+    FORWARD_SPEED = 0.03
+    FORWARD_TIME = 2.0
 
     BACKUP_SPEED = -0.05
     BACKUP_TIME = 2.0
@@ -203,7 +205,7 @@ class ArUcoParking(Node):
         if v > 0.0 or abs(w) > 0.001:
             front = max(
                 front,
-                self.scan_min - 0.024 + 0.03
+                max(self.scan_min, 0.16) - 0.024 + 0.03
             )
 
         for t in np.linspace(0.0, 0.4, 5):
@@ -233,10 +235,11 @@ class ArUcoParking(Node):
 
                 # 전방 장애물이 검출된 경우
                 # 다음 Forward에서도 기억한다.
-                if v > 0.0 and np.any(
+                if (v > 0.0 or abs(w) > 0.001) and np.any(
                     collision & (rx >= 0.0)
                 ):
                     self.front_blocked = True
+                    
 
                 self.stop()
 
@@ -456,6 +459,40 @@ class ArUcoParking(Node):
         ) = map(float, r.as_quat())
 
         self.broadcaster.sendTransform(out)
+
+        # 실제 ArUco 마커에 연결된 물체 위치
+        # Virtual Marker 200에는 이 보정을 적용하지 않는다.
+        if self.target != 200:
+
+            object_position = p.copy()
+
+            object_position[:2] -= (
+                self.OBJECT_OFFSET * n
+            )
+
+            object_tf = TransformStamped()
+
+            object_tf.header.stamp = base.header.stamp
+            object_tf.header.frame_id = 'odom'
+
+            object_tf.child_frame_id = (
+                f'locked_object_{self.target}'
+            )
+
+            (
+                object_tf.transform.translation.x,
+                object_tf.transform.translation.y,
+                object_tf.transform.translation.z
+            ) = map(float, object_position)
+
+            (
+                object_tf.transform.rotation.x,
+                object_tf.transform.rotation.y,
+                object_tf.transform.rotation.z,
+                object_tf.transform.rotation.w
+            ) = map(float, r.as_quat())
+
+            self.broadcaster.sendTransform(object_tf)
 
         return p, n
 
