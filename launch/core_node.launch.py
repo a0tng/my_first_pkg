@@ -141,8 +141,10 @@ def generate_launch_description():
         output='screen',
     )
 
-    launch_rqt = ExecuteProcess(
-        cmd=['rqt', '--perspective-file', os.path.expanduser('~/robot.perspective'),],
+    launch_rqt = Node(
+        package='rqt_gui',
+        executable='rqt_gui',
+        arguments=['--perspective-file',PathJoinSubstitution([FindPackageShare('my_first_pkg'), 'robot.perspective']),],
         output='screen'
     )
 

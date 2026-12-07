@@ -22,6 +22,7 @@ setup(
         (os.path.join('share', package_name, 'pkg_tools', 'rviz'), glob('pkg_tools/rviz/*.rviz')),
         (os.path.join('share', package_name, 'pkg_tools', 'urdf'), glob('pkg_tools/urdf/*')),
         (os.path.join('share', package_name, 'pkg_tools', 'ros2_control'), glob('pkg_tools/ros2_control/*')),
+        ('share/' + package_name, glob('*.perspective')),
     ], 
     install_requires=['setuptools'],
     zip_safe=True,
