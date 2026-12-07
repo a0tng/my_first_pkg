@@ -110,7 +110,12 @@ def generate_launch_description():
     launch_llm = Node(
         package='my_first_pkg',
         executable='llm_cmd',
-        prefix='gnome-terminal --wait --',
+        prefix=(
+            'env '
+            '-u GNOME_TERMINAL_SCREEN '
+            '-u GNOME_TERMINAL_SERVICE '
+            'gnome-terminal --window --wait --'
+        ),
         output='screen',
     )
 
