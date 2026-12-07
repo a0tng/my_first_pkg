@@ -176,7 +176,7 @@ class ArUcoParking(Node):
 
         self.is_marker_pose_received = True
 
-    def _run(self):
+def _run(self):
 
     if self.marker_frame is None:
         return
@@ -245,7 +245,7 @@ class ArUcoParking(Node):
 
     self.fn_parking()
     
-    def recover_marker(self):
+def recover_marker(self):
 
     now = time.monotonic()
 
