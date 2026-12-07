@@ -141,6 +141,11 @@ def generate_launch_description():
         output='screen',
     )
 
+    launch_rqt = ExecuteProcess(
+        cmd=['rqt'],
+        output='screen'
+    )
+
     return LaunchDescription([
         marker_size_arg,
         ai_python_arg,
@@ -153,4 +158,5 @@ def generate_launch_description():
         launch_yolo_sam,
         launch_virtual_marker,
         core_node,
+        launch_rqt
     ])
