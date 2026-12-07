@@ -102,6 +102,9 @@ class ArUcoParking(Node):
         self.scan_min = 0.0
 
         self.front_blocked = False
+        self.blocked_points = None
+        self.blocked_scan_ns = 0
+        self.motion_requested_at = 0.0
 
         self.create_timer(0.1, self.tick)
 
@@ -189,12 +192,40 @@ class ArUcoParking(Node):
                 throttle_duration_sec=1.0
             )
             return False
-
-        if v > 0.0 and self.front_blocked:
-            self.stop()
-            return False
-
+        
         x, y = self.scan
+
+        # Parking에서 검출된 장애물을
+        # 현재 LiDAR 데이터로 다시 확인
+        if v > 0.0 and self.front_blocked:
+
+            if self.blocked_points is None or len(x) == 0:
+                self.stop()
+                return False
+
+            points = np.column_stack((x, y))
+
+            delta = (
+                self.blocked_points[:, None, :]
+                - points[None, :, :]
+            )
+
+            distances = np.linalg.norm(delta, axis=2)
+            nearest = np.argmin(distances, axis=1)
+
+            # 이전 장애물이 근거리 사각지대로
+            # 사라졌다면 안전을 위해 정지
+            if np.any(
+                np.min(distances, axis=1) > 0.03
+            ):
+                self.stop()
+                return False
+
+            self.blocked_points = points[nearest].copy()
+
+            self.blocked_scan_ns = Time.from_msg(
+                self.scan_stamp
+            ).nanoseconds
 
         front = 0.12
         rear = 0.217
@@ -235,12 +266,23 @@ class ArUcoParking(Node):
 
                 # 전방 장애물이 검출된 경우
                 # 다음 Forward에서도 기억한다.
-                if (v > 0.0 or abs(w) > 0.001) and np.any(
-                    collision & (rx >= 0.0)
+               
+                blocked = collision & (rx >= 0.0)
+
+                if (
+                    (v > 0.0 or abs(w) > 0.001)
+                    and np.any(blocked)
                 ):
                     self.front_blocked = True
-                    
 
+                    self.blocked_points = np.column_stack(
+                        (x[blocked], y[blocked])
+                    )
+
+                    self.blocked_scan_ns = Time.from_msg(
+                        self.scan_stamp
+                    ).nanoseconds
+                    
                 self.stop()
 
                 self.get_logger().warn(
@@ -303,6 +345,8 @@ class ArUcoParking(Node):
         self.locked = None
         self.last_seen = 0.0
         self.front_blocked = False
+        self.blocked_points = None
+        self.blocked_scan_ns = 0
 
         self.search_end = (
             time.monotonic() + self.SEARCH_TIMEOUT
@@ -347,6 +391,7 @@ class ArUcoParking(Node):
 
         self.motion_end = None
         self.motion_last = None
+        self.motion_requested_at = time.monotonic()
         self.mode = 'motion'
 
         response.success = True
@@ -520,6 +565,34 @@ class ArUcoParking(Node):
 
         # Forward / Backup
         if self.mode == 'motion':
+            
+            # Parking에서 충돌 판정이 발생했다면
+            # Forward 시작 전 새로운 스캔을 한 번 확인
+            if (
+                self.motion_speed > 0.0
+                and self.motion_end is None
+                and self.front_blocked
+            ):
+
+                scan_ns = (
+                    Time.from_msg(
+                        self.scan_stamp
+                    ).nanoseconds
+                    if self.scan_stamp is not None
+                    else 0
+                )
+
+                if scan_ns <= self.blocked_scan_ns:
+
+                    self.stop()
+
+                    if now - self.motion_requested_at > 0.7:
+                        self.finish(
+                            False,
+                            'Fresh LiDAR unavailable'
+                        )
+
+                    return
 
             if (
                 self.motion_end is not None
