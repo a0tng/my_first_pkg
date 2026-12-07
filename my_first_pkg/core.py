@@ -9,11 +9,17 @@
 import threading
 import time
 import json
+import math
+import numpy as np
 from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose, BackUp, DriveOnHeading
 from tf2_ros import Buffer, TransformListener, TransformException
+from geometry_msgs.msg import Twist
+from sensor_msgs import LaserScan
+from rclpy.qos import qos_profile_sensor_data
+from scipy.spatial.transform import Rotation
 from rclpy.time import Time
 from action_msgs.msg import GoalStatus
 import rclpy
@@ -106,9 +112,6 @@ class Core(Node):
         self.manipulator_event = threading.Event()
         self.backup_client = ActionClient(self, BackUp, '/backup')
         self.forward_client = ActionClient(self, DriveOnHeading, '/drive_on_heading')
-        self.forward_scan = None
-        self.forward_scan_sub = self.create_subscription(LaserScan, '/scan', self.forward_scan_callback, qos_profile_sensor_data)
-        self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         
@@ -342,132 +345,42 @@ class Core(Node):
 
         self.get_logger().info('Safe backup completed.')
 
-    def forward_scan_callback(self, msg):
-    self.forward_scan = msg
-
     def safe_forward(self):
-
-    distance = 0.03
-    speed = 0.02
-    timeout = 5.0
-
-    def get_pose():
-        tf = self.tf_buffer.lookup_transform(
-            'odom', 'base_link', Time()
-        )
-
-        age = (
-            self.get_clock().now().nanoseconds
-            - Time.from_msg(tf.header.stamp).nanoseconds
-        ) / 1e9
-
-        if not 0.0 <= age <= 0.5:
-            raise RuntimeError('Odometry expired')
-
-        return tf.transform.translation
-
-    try:
-        start = get_pose()
-        start_time = time.monotonic()
-
+        def wait_future(future, timeout):
+            deadline = time.monotonic() + timeout
+            while not future.done():
+                if not rclpy.ok() or time.monotonic() >= deadline:
+                    raise RuntimeError('Forward timeout')
+                time.sleep(0.1)
+            return future.result()
+        if not self.forward_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError('Forward server unavailable')
+        goal = DriveOnHeading.Goal()
+        goal.target.x = 0.05
+        goal.speed = 0.02
+        goal.time_allowance.sec = 5
         self.get_logger().info('Starting safe forward.')
+        future = self.forward_client.send_goal_async(goal)
+        try:
+            handle = wait_future(future, 5.0)
+        except RuntimeError:
+            def cancel_late(f):
+                h = f.result()
+                if h and h.accepted:
+                    h.cancel_goal_async()
+            future.add_done_callback(cancel_late)
+            raise
+        if not handle.accepted:
+            raise RuntimeError('Forward rejected')
+        try:
+            result = wait_future(handle.get_result_async(), 8.0)
+        except RuntimeError:
+            handle.cancel_goal_async()
+            raise
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            raise RuntimeError('Forward failed')
+        self.get_logger().info('Safe forward completed.')
 
-        while rclpy.ok():
-
-            if time.monotonic() - start_time > timeout:
-                raise RuntimeError('Forward timeout')
-
-            current = get_pose()
-
-            moved = math.hypot(
-                current.x - start.x,
-                current.y - start.y
-            )
-
-            if moved >= distance:
-                break
-
-            scan = self.forward_scan
-
-            if scan is None:
-                raise RuntimeError('No LiDAR data')
-
-            age = (
-                self.get_clock().now().nanoseconds
-                - Time.from_msg(scan.header.stamp).nanoseconds
-            ) / 1e9
-
-            if not 0.0 <= age <= 0.5:
-                raise RuntimeError('LiDAR data expired')
-
-            ranges = np.array(scan.ranges)
-
-            angles = (
-                scan.angle_min
-                + np.arange(len(ranges))
-                * scan.angle_increment
-            )
-
-            valid = (
-                np.isfinite(ranges)
-                & (ranges >= scan.range_min)
-                & (ranges <= scan.range_max)
-            )
-
-            if not np.any(valid):
-                raise RuntimeError('Invalid LiDAR data')
-
-            tf = self.tf_buffer.lookup_transform(
-                'base_link',
-                scan.header.frame_id,
-                Time.from_msg(scan.header.stamp)
-            )
-
-            q = tf.transform.rotation
-            p = tf.transform.translation
-
-            points = np.column_stack((
-                ranges[valid] * np.cos(angles[valid]),
-                ranges[valid] * np.sin(angles[valid]),
-                np.zeros(np.count_nonzero(valid))
-            ))
-
-            points = Rotation.from_quat(
-                [q.x, q.y, q.z, q.w]
-            ).apply(points)
-
-            points += np.array([p.x, p.y, p.z])
-
-            x = points[:, 0]
-            y = points[:, 1]
-
-            remaining = distance - moved
-
-            # 기존 Parking 충돌 검사 영역
-            collision = (
-                (x >= -0.217)
-                & (x <= 0.12 + remaining + 0.01)
-                & (np.abs(y) <= 0.173)
-            )
-
-            if np.any(collision):
-                raise RuntimeError('Forward obstacle detected')
-
-            twist = Twist()
-            twist.linear.x = speed
-
-            self.cmd_vel_pub.publish(twist)
-            time.sleep(0.1)
-
-    finally:
-        if rclpy.ok():
-            self.cmd_vel_pub.publish(Twist())
-
-    if not rclpy.ok():
-        raise RuntimeError('Forward interrupted')
-
-    self.get_logger().info('Safe forward completed.')
-    
     def get_fresh_marker(self, marker_id, since):
         deadline = time.monotonic() + 5.0
         while rclpy.ok() and time.monotonic() < deadline:
