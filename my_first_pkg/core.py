@@ -257,7 +257,7 @@ class Core(Node):
         if not client.wait_for_service(timeout_sec=5.0):
             raise RuntimeError(f'{name} service unavailable')
         req = SetParameters.Request()
-        req.parameters = [Parameter('enabled', value=enabled).to_parameter_msg]
+        req.parameters = [Parameter('enabled', value=enabled).to_parameter_msg()]
         future = client.call_async(req)
         deadline = time.monotonic() + 5.0
         while not future.done():
@@ -468,6 +468,8 @@ class Core(Node):
             self.scenario_running = False
             return
 
+        self.parking_in_progress = False
+
         # 4. Pick
         try:
             self.safe_forward()
@@ -545,6 +547,8 @@ class Core(Node):
             self.scenario_running = False
             return
 
+        self.parking_in_progress = False
+
         # 7. Place
         place_msg = String()
         place_msg.data = f'place_target:{object_name}'
@@ -610,6 +614,7 @@ class Core(Node):
         def parking(marker_id):
 
             self.parking_event.clear()
+            self.parking_in_progress = True
 
             self.target_marker_pub.publish(
                 Int32(data=marker_id))
@@ -617,6 +622,7 @@ class Core(Node):
             if not self.parking_event.wait(timeout=90.0):
                 raise RuntimeError(
                     f'Parking {marker_id} timeout')
+            self.parking_in_progress = False
 
         def manipulate(command):
 
@@ -748,6 +754,7 @@ class Core(Node):
 
             motion_started = True
             parking_started = True
+            self.parking_in_progress = True
 
             self.target_marker_pub.publish(marker_msg)
 
@@ -757,6 +764,7 @@ class Core(Node):
                 )
 
             parking_started = False
+            self.parking_in_progress = False
 
             self.get_logger().info(
                 'Virtual Marker parking completed.'

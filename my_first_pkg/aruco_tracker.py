@@ -71,6 +71,10 @@ class ArUcoTracker(Node):
             10
         )
 
+    def image_callback(self, img_msg: CompressedImage):
+        if not self.get_parameter('enabled').value:
+            return
+
     def target_marker_callback(self, msg: Int32):
         self.target_marker_id = msg.data
         self.get_logger().info(f'Target marker ID selected: {self.target_marker_id}')
