@@ -349,130 +349,130 @@ class Core(Node):
         self.get_logger().info('Safe backup completed.')
     
     def forward_scan_callback(self, msg):
-    self.forward_scan = msg
-    
+        self.forward_scan = msg
+        
     def safe_forward(self):
 
-    distance = 0.03
-    speed = 0.02
-    timeout = 5.0
+        distance = 0.03
+        speed = 0.02
+        timeout = 5.0
 
-    def get_pose():
-        tf = self.tf_buffer.lookup_transform(
-            'odom', 'base_link', Time()
-        )
-
-        age = (
-            self.get_clock().now().nanoseconds
-            - Time.from_msg(tf.header.stamp).nanoseconds
-        ) / 1e9
-
-        if not 0.0 <= age <= 0.5:
-            raise RuntimeError('Odometry expired')
-
-        return tf.transform.translation
-
-    try:
-        start = get_pose()
-        start_time = time.monotonic()
-
-        self.get_logger().info('Starting safe forward.')
-
-        while rclpy.ok():
-
-            if time.monotonic() - start_time > timeout:
-                raise RuntimeError('Forward timeout')
-
-            current = get_pose()
-
-            moved = math.hypot(
-                current.x - start.x,
-                current.y - start.y
+        def get_pose():
+            tf = self.tf_buffer.lookup_transform(
+                'odom', 'base_link', Time()
             )
-
-            if moved >= distance:
-                break
-
-            scan = self.forward_scan
-
-            if scan is None:
-                raise RuntimeError('No LiDAR data')
 
             age = (
                 self.get_clock().now().nanoseconds
-                - Time.from_msg(scan.header.stamp).nanoseconds
+                - Time.from_msg(tf.header.stamp).nanoseconds
             ) / 1e9
 
             if not 0.0 <= age <= 0.5:
-                raise RuntimeError('LiDAR data expired')
+                raise RuntimeError('Odometry expired')
 
-            ranges = np.array(scan.ranges)
+            return tf.transform.translation
 
-            angles = (
-                scan.angle_min
-                + np.arange(len(ranges))
-                * scan.angle_increment
-            )
+        try:
+            start = get_pose()
+            start_time = time.monotonic()
 
-            valid = (
-                np.isfinite(ranges)
-                & (ranges >= scan.range_min)
-                & (ranges <= scan.range_max)
-            )
+            self.get_logger().info('Starting safe forward.')
 
-            if not np.any(valid):
-                raise RuntimeError('Invalid LiDAR data')
+            while rclpy.ok():
 
-            tf = self.tf_buffer.lookup_transform(
-                'base_link',
-                scan.header.frame_id,
-                Time.from_msg(scan.header.stamp)
-            )
+                if time.monotonic() - start_time > timeout:
+                    raise RuntimeError('Forward timeout')
 
-            q = tf.transform.rotation
-            p = tf.transform.translation
+                current = get_pose()
 
-            points = np.column_stack((
-                ranges[valid] * np.cos(angles[valid]),
-                ranges[valid] * np.sin(angles[valid]),
-                np.zeros(np.count_nonzero(valid))
-            ))
+                moved = math.hypot(
+                    current.x - start.x,
+                    current.y - start.y
+                )
 
-            points = Rotation.from_quat(
-                [q.x, q.y, q.z, q.w]
-            ).apply(points)
+                if moved >= distance:
+                    break
 
-            points += np.array([p.x, p.y, p.z])
+                scan = self.forward_scan
 
-            x = points[:, 0]
-            y = points[:, 1]
+                if scan is None:
+                    raise RuntimeError('No LiDAR data')
 
-            remaining = distance - moved
+                age = (
+                    self.get_clock().now().nanoseconds
+                    - Time.from_msg(scan.header.stamp).nanoseconds
+                ) / 1e9
 
-            # 기존 Parking 충돌 검사 영역
-            collision = (
-                (x >= -0.217)
-                & (x <= 0.12 + remaining + 0.01)
-                & (np.abs(y) <= 0.173)
-            )
+                if not 0.0 <= age <= 0.5:
+                    raise RuntimeError('LiDAR data expired')
 
-            if np.any(collision):
-                raise RuntimeError('Forward obstacle detected')
+                ranges = np.array(scan.ranges)
 
-            twist = Twist()
-            twist.linear.x = speed
+                angles = (
+                    scan.angle_min
+                    + np.arange(len(ranges))
+                    * scan.angle_increment
+                )
 
-            self.cmd_vel_pub.publish(twist)
-            time.sleep(0.1)
+                valid = (
+                    np.isfinite(ranges)
+                    & (ranges >= scan.range_min)
+                    & (ranges <= scan.range_max)
+                )
 
-    finally:
-        if rclpy.ok():
-            self.cmd_vel_pub.publish(Twist())
+                if not np.any(valid):
+                    raise RuntimeError('Invalid LiDAR data')
 
-    if not rclpy.ok():
-        raise RuntimeError('Forward interrupted')
+                tf = self.tf_buffer.lookup_transform(
+                    'base_link',
+                    scan.header.frame_id,
+                    Time.from_msg(scan.header.stamp)
+                )
 
-    self.get_logger().info('Safe forward completed.')
+                q = tf.transform.rotation
+                p = tf.transform.translation
+
+                points = np.column_stack((
+                    ranges[valid] * np.cos(angles[valid]),
+                    ranges[valid] * np.sin(angles[valid]),
+                    np.zeros(np.count_nonzero(valid))
+                ))
+
+                points = Rotation.from_quat(
+                    [q.x, q.y, q.z, q.w]
+                ).apply(points)
+
+                points += np.array([p.x, p.y, p.z])
+
+                x = points[:, 0]
+                y = points[:, 1]
+
+                remaining = distance - moved
+
+                # 기존 Parking 충돌 검사 영역
+                collision = (
+                    (x >= -0.217)
+                    & (x <= 0.12 + remaining + 0.01)
+                    & (np.abs(y) <= 0.173)
+                )
+
+                if np.any(collision):
+                    raise RuntimeError('Forward obstacle detected')
+
+                twist = Twist()
+                twist.linear.x = speed
+
+                self.cmd_vel_pub.publish(twist)
+                time.sleep(0.1)
+
+        finally:
+            if rclpy.ok():
+                self.cmd_vel_pub.publish(Twist())
+
+        if not rclpy.ok():
+            raise RuntimeError('Forward interrupted')
+
+        self.get_logger().info('Safe forward completed.')
 
     def get_fresh_marker(self, marker_id, since):
         deadline = time.monotonic() + 5.0
