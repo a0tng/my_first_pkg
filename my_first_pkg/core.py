@@ -1,5 +1,6 @@
 #ros2 launch my_first_pkg core_node.launch.py
 #ros2 run rqt_image_view rqt_image_view
+#sudo timedatectl set-ntp true && sudo systemctl restart systemd-timesyncd
 
 #ros2 launch turtlebot3_manipulation_bringup hardware.launch.py
 #ros2 run camera_ros camera_node --ros-args \
@@ -11,7 +12,9 @@ import json
 from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
-from nav2_msgs.action import NavigateToPose, BackUp
+from nav2_msgs.action import NavigateToPose, BackUp, DriveOnHeading
+from tf2_ros import Buffer, TransformListener, TransformException
+from rclpy.time import Time
 from action_msgs.msg import GoalStatus
 import rclpy
 from rclpy.action import ActionClient
@@ -97,6 +100,9 @@ class Core(Node):
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
         self.backup_client = ActionClient(self, BackUp, '/backup')
+        self.forward_client = ActionClient(self, DriveOnHeading, '/drive_on_heading')
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         
     def scenario_callback(self, msg: String):
 
@@ -275,6 +281,56 @@ class Core(Node):
             raise RuntimeError('Backup failed')
 
         self.get_logger().info('Safe backup completed.')
+
+    def safe_forward(self):
+        def wait_future(future, timeout):
+            deadline = time.monotonic() + timeout
+            while not future.done():
+                if not rclpy.ok() or time.monotonic() >= deadline:
+                    raise RuntimeError('Forward timeout')
+                time.sleep(0.1)
+            return future.result()
+        if not self.forward_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError('Forward server unavailable')
+        goal = DriveOnHeading.Goal()
+        goal.target.x = 0.02
+        goal.speed = 0.02
+        goal.time_allowance.sec = 5
+        self.get_logger().info('Starting safe forward.')
+        future = self.forward_client.send_goal_async(goal)
+        try:
+            handle = wait_future(future, 5.0)
+        except RuntimeError:
+            def cancel_late(f):
+                h = f.result()
+                if h and h.accepted:
+                    h.cancel_goal_async()
+            future.add_done_callback(cancel_late)
+            raise
+        if not handle.accepted:
+            raise RuntimeError('Forward rejected')
+        try:
+            result = wait_future(handle.get_result_async(), 8.0)
+        except RuntimeError:
+            handle.cancel_goal_async()
+            raise
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            raise RuntimeError('Forward failed')
+        self.get_logger().info('Safe forward completed.')
+
+    def get_fresh_marker(self, marker_id, since):
+        deadline = time.monotonic() + 5.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            try: 
+                trans = self.tf_buffer.lookup_transform('base_footprint', f'ar_marker_{marker_id}', Time())
+                stamp = Time.from_msg(trans.header.stamp).nanoseconds
+                age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+                if stamp >= since and 0.0 <= age <= 0.3:
+                    return trans.transform.translation
+            except TransformException:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError('Fresh marker TF unavailable')
     
     def run_scenario1(self):
         self.scenario_running = True
@@ -354,8 +410,16 @@ class Core(Node):
             return
 
         # 4. Pick
+        try:
+            self.safe_forward()
+            since = self.get_clock().now().nanoseconds
+            target = self.get_fresh_marker(target_marker_id, since)
+        except Exception as e:
+            self.get_logger().error(str(e))
+            self.get_logger().error('check robot state before restarting Core.')
+            return
         pick_msg = String()
-        pick_msg.data = f'pick_target:{object_name}'
+        pick_msg.data = (f'pick_target:{object_name}:' f'{target.x}:{target.y}:{target.z}')
 
         self.manipulator_event.clear()
         self.manipulator_pub.publish(pick_msg)

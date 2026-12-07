@@ -1,3 +1,4 @@
+#sudo timedatectl set-ntp true && sudo systemctl restart systemd-timesyncd
 import os
 from launch.actions import ExecuteProcess
 from launch.conditions import IfCondition

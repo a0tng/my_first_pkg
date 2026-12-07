@@ -36,7 +36,7 @@ class ArUcoTracker(Node):
             )
 
 
-        self.marker_dict_id = 'DICT_5X5_250'
+        self.marker_dict_id = 'DICT_4X4_50'
 
         self.camera_info_msg = None
         self.intrinsic_mat = None

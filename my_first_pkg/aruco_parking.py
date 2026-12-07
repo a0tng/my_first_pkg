@@ -84,7 +84,7 @@ class ArUcoParking(Node):
         self.marker_2d_pose_y = .0
         self.marker_2d_theta = .0
 
-        self.parking_distance_to_marker = 0.20
+        self.parking_distance_to_marker = 0.205
 
         self.previous_robot_2d_theta = .0
         self.total_robot_2d_theta = .0
@@ -150,8 +150,7 @@ class ArUcoParking(Node):
 
         result = self.get_2D_marker_pose()
         if result is None:
-            if self.target_marker_id == 200:
-                self.is_marker_pose_received = False
+            self.is_marker_pose_received = False
             return
         pose_x, pose_y, theta = result
 
@@ -164,12 +163,14 @@ class ArUcoParking(Node):
     def _run(self):
         if self.marker_frame is None:
             return
-        if(
-            self.target_marker_id == 200
-            and not self.is_marker_pose_received
-        ):
-            self.fn_stop()
-            return
+        if not self.is_marker_pose_received:
+            if(
+                self.target_marker_id == 200
+                or self.current_parking_sequence
+                != self.ParkingSequence.search_parking_lot.value
+            ):
+                self.fn_stop()
+                return
         self.fn_parking()
 
     def fn_parking(self):
@@ -303,13 +304,19 @@ class ArUcoParking(Node):
         return False
 
     def seq_parking(self):
-        desired_angle_turn = math.atan2(self.marker_2d_pose_y - 0, self.marker_2d_pose_x - 0)
-        self.fn_track_marker(-desired_angle_turn)
-        if abs(self.marker_2d_pose_x) < self.parking_distance_to_marker:
+        if not self.is_marker_pose_received:
+            self.fn_stop()
+            return False
+        if abs(self.marker_2d_pose_x) <= self.parking_distance_to_marker:
             self.fn_stop()
             return True
-        else:
-            return False
+        desired_angle_turn = math.atan2(
+            self.marker_2d_pose_y,
+            self.marker_2d_pose_x
+        )
+
+        self.fn_track_marker(-desired_angle_turn)
+        return False
 
     def seq_retry_parking(self):
         desired_angle_turn = math.atan2(self.marker_2d_pose_y - 0, self.marker_2d_pose_x - 0)
@@ -437,12 +444,12 @@ class ArUcoParking(Node):
             self.get_logger().warn(f'Marker TF error: {e}', throttle_duration_sec=2.0)
             return None
 
-        if self.target_marker_id == 200:
-            stamp = trans.header.stamp
-            age = (
-                self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) * 1e-9
-            if not 0.0 <= age <= 1.0:
-                return None
+        stamp = trans.header.stamp
+        age = (self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) * 1e-9
+        max_age = 1.0 if self.target_marker_id == 200 else 0.3
+            
+        if not 0.0 <= age <= max_age:
+            return None
             
 
         quaternion = (

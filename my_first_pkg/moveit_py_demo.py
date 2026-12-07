@@ -179,9 +179,9 @@ def approach1_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.02
+    pp.position.x = target.point.x + 0.05
     pp.position.y = target.point.y
-    pp.position.z = target.point.z + 0.15
+    pp.position.z = target.point.z + 0.08
     pp.orientation.w = 1.0
     pc.constraint_region.primitive_poses.append(pp)
     pc.weight = 1.0
@@ -225,7 +225,7 @@ def approach2_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.02
+    pp.position.x = target.point.x + 0.08
     pp.position.y = target.point.y
     pp.position.z = target.point.z + 0.18
     pp.orientation.w = 1.0
