@@ -350,7 +350,7 @@ class Core(Node):
         if not self.forward_client.wait_for_server(timeout_sec=5.0):
             raise RuntimeError('Forward server unavailable')
         goal = DriveOnHeading.Goal()
-        goal.target.x = 0.02
+        goal.target.x = 0.05
         goal.speed = 0.02
         goal.time_allowance.sec = 5
         self.get_logger().info('Starting safe forward.')
@@ -472,7 +472,7 @@ class Core(Node):
 
         # 4. Pick
         try:
-            #self.safe_forward()
+            self.safe_forward()
             since = self.get_clock().now().nanoseconds
             target = self.get_fresh_marker(target_marker_id, since)
         except Exception as e:

@@ -84,7 +84,7 @@ class ArUcoParking(Node):
         self.marker_2d_pose_y = .0
         self.marker_2d_theta = .0
 
-        self.parking_distance_to_marker = 0.205
+        self.parking_distance_to_marker = 0.24
 
         self.previous_robot_2d_theta = .0
         self.total_robot_2d_theta = .0
@@ -376,7 +376,7 @@ class ArUcoParking(Node):
         desired_angle_turn = -1. * math.atan2(self.marker_2d_pose_y - 0, self.marker_2d_pose_x - 0)
         self.fn_turn(desired_angle_turn)
 
-        if abs(desired_angle_turn) < 0.01:
+        if abs(desired_angle_turn) < 0.05:
             self.fn_stop()
             return True
         else:
@@ -517,6 +517,9 @@ class ArUcoParking(Node):
     def fn_turn(self, theta):
         Kp = 1.0
         angular_z = Kp * theta
+
+        if abs(theta) >= 0.05:
+            angular_z = math.copysign(max(0.08, min(abs(angular_z), 0.3)), angular_z)
 
         twist = Twist()
         twist.linear.x = 0.0
