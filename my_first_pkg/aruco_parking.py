@@ -44,6 +44,10 @@ class ArUcoParking(Node):
 
     BACKUP_SPEED = -0.05
     BACKUP_TIME = 2.0
+    
+    LOCK_SAMPLE_COUNT = 3
+    LOCK_SAMPLE_WAIT = 0.5
+    LOCK_NORMAL_TOL = math.radians(20.0)
 
     def __init__(self):
         super().__init__('aruco_parking')
@@ -85,6 +89,8 @@ class ArUcoParking(Node):
         self.mode = 'idle'
         self.target = None
         self.locked = None
+        self.lock_samples = []
+        self.lock_sample_stamp = -1
         self.last_seen = 0.0
         self.selected_stamp = 0
 
@@ -331,6 +337,8 @@ class ArUcoParking(Node):
 
             self.target = None
             self.locked = None
+            self.lock_samples.clear()
+            self.lock_sample_stamp = -1
             return
 
         if self.mode != 'idle':
@@ -343,6 +351,8 @@ class ArUcoParking(Node):
         )
 
         self.locked = None
+        self.lock_samples.clear()
+        self.lock_sample_stamp = -1
         self.last_seen = 0.0
         self.front_blocked = False
         self.blocked_points = None
@@ -431,38 +441,43 @@ class ArUcoParking(Node):
 
                 p, r = self.unpack(raw)
 
+                
                 if self.locked is None:
 
-                    # 마커 면의 법선 방향
                     n = r.apply([0.0, 0.0, 1.0])[:2]
                     length = np.linalg.norm(n)
 
-                    if length > 0.2:
-
+                    if (
+                        length > 0.2
+                        and np.all(np.isfinite(p))
+                        and stamp > self.lock_sample_stamp
+                    ):
                         n /= length
                         b, _ = self.unpack(base)
 
-                        # 로봇이 위치한 쪽의 법선 선택
                         if np.dot(b[:2] - p[:2], n) < 0:
                             n = -n
 
-                        self.locked = (p, r, stamp, n)
-                        self.last_seen = now
+                        self.lock_sample_stamp = stamp
 
-                        self.get_logger().info(
-                            f'Marker {self.target} locked'
-                        )
+                        # Virtual Marker는 기존 방식 유지
+                        if self.target == 200:
+                            self.locked = (p, r, stamp, n)
+                            self.last_seen = now
+
+                        else:
+                            self.lock_samples.append(
+                                (p.copy(), r, stamp, n.copy(), now)
+                            )
 
                 else:
 
                     old_p, old_r, _, old_n = self.locked
 
-                    # 작은 마커의 위치값 급변 방지
                     if np.linalg.norm(p - old_p) <= 0.04:
 
                         p = 0.7 * old_p + 0.3 * p
 
-                        # 최초 저장한 방향 유지
                         self.locked = (
                             p, old_r, stamp, old_n
                         )
@@ -471,6 +486,77 @@ class ArUcoParking(Node):
 
         except (TransformException, ValueError):
             pass
+            
+        # 최초 방향값 안정화
+        if self.locked is None and self.lock_samples:
+
+            elapsed = now - self.lock_samples[0][4]
+
+            if (
+                len(self.lock_samples) >= self.LOCK_SAMPLE_COUNT
+                or elapsed >= self.LOCK_SAMPLE_WAIT
+                or now >= self.search_end - 0.15
+            ):
+
+                samples = self.lock_samples
+
+                normals = np.array([
+                    s[3] for s in samples
+                ])
+
+                # 다른 방향값들과 가장 가까운 관측 선택
+                angles = np.arccos(
+                    np.clip(
+                        normals @ normals.T,
+                        -1.0, 1.0
+                    )
+                )
+
+                center = int(
+                    np.argmin(np.sum(angles, axis=1))
+                )
+
+                # 크게 벗어나는 방향값 제외
+                valid = [
+                    s for i, s in enumerate(samples)
+                    if angles[center, i] <= self.LOCK_NORMAL_TOL
+                ]
+
+                n = np.mean(
+                    [s[3] for s in valid],
+                    axis=0
+                )
+
+                n /= np.linalg.norm(n)
+
+                p = np.median(
+                    [s[0] for s in valid],
+                    axis=0
+                )
+
+                ref = samples[center]
+
+                # 평균 법선과 저장 회전값의 방향 변화 일치
+                delta_yaw = math.atan2(
+                    ref[3][0] * n[1] - ref[3][1] * n[0],
+                    np.dot(ref[3], n)
+                )
+
+                r = Rotation.from_rotvec(
+                    [0.0, 0.0, delta_yaw]
+                ) * ref[1]
+
+                stamp = max(s[2] for s in samples)
+
+                self.locked = (p, r, stamp, n)
+                self.last_seen = max(s[4] for s in valid)
+
+                self.get_logger().info(
+                    f'Marker {self.target} locked: '
+                    f'{len(valid)}/{len(samples)} samples'
+                )
+
+                self.lock_samples.clear()
 
         if (
             self.locked is None
