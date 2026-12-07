@@ -160,10 +160,10 @@ controller_server:
       max_speed_xy: 0.2
       min_speed_theta: 0.0
 
-      acc_lim_x: 2.5
+      acc_lim_x: 1.0
       acc_lim_y: 0.0
       acc_lim_theta: 1.6
-      decel_lim_x: -2.5
+      decel_lim_x: -1.0
       decel_lim_y: 0.0
       decel_lim_theta: -3.2
 
@@ -354,8 +354,8 @@ velocity_smoother:
     feedback: "OPEN_LOOP"
     max_velocity: [0.20, 0.0, 1.0]
     min_velocity: [-0.15, 0.0, -1.0]
-    max_accel: [2.5, 0.0, 3.2]
-    max_decel: [-2.5, 0.0, -3.2]
+    max_accel: [1.0, 0.0, 3.2]
+    max_decel: [-1.0, 0.0, -3.2]
     odom_topic: "odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
