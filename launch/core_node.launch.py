@@ -142,7 +142,7 @@ def generate_launch_description():
     )
 
     launch_rqt = ExecuteProcess(
-        cmd=['rqt'],
+        cmd=['rqt', '--perspective-file', os.path.expanduser('~/robot.perspective'),],
         output='screen'
     )
 
