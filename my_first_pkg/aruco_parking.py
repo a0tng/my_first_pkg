@@ -797,7 +797,7 @@ class ArUcoParking(Node):
                 return
 
             w = np.clip(
-                1.2 * heading,
+                0.6 * heading,
                 -self.ANGULAR_SPEED,
                 self.ANGULAR_SPEED
             )
