@@ -18,6 +18,7 @@ class ArUcoTracker(Node):
         super().__init__('aruco_tracker')
 
         self.declare_parameter('marker_size', 0.025)
+        self.declare_parameter('enabled', True)
         self.marker_size = self.get_parameter('marker_size').get_parameter_value().double_value
         self.get_logger().info(f'marker size: {self.marker_size}')
 

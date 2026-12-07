@@ -94,7 +94,12 @@ class Core(Node):
             GetParameters,
             '/virtual_marker/get_parameters'
         )
-        
+
+        self.aruco_param_clint = self.create_client(SetParameters, '/aruco_tracker/set_parameters')
+
+        self.active_detectors = set()
+        self.perception_worker_active = False
+        self.parking_in_progress = False
         self.selected_scenario = None
         self.scenario_running = False
         self.parking_event = threading.Event()
@@ -106,7 +111,7 @@ class Core(Node):
         
     def scenario_callback(self, msg: String):
 
-        if self.scenario_running:
+        if self.scenario_running or self.perception_worker_active:
             self.get_logger().info(
                 'A scenario is already running.')
             return
@@ -143,7 +148,8 @@ class Core(Node):
         self.get_logger().info(
             f'Selected scenario: {self.selected_scenario}')
 
-        thread = threading.Thread(target=target)
+        self.perception_worker_active = True
+        thread = threading.Thread(target=self.run_with_perception, args=(target,))
         thread.start()
         
     def set_initial_pose(self):
@@ -235,7 +241,58 @@ class Core(Node):
             time.sleep(0.1)
 
         return None
-        
+
+    def set_detector(self, name, enabled):
+        if not enabled and name not in self.active_detectors:
+            return
+        if name == 'aruco':
+            client = self.aruco_param_clint
+        elif name == 'yolo':
+            client = self.yolo_param_client
+        else:
+            raise ValueError('Unknown detector')
+
+        if enabled:
+            self.active_detectors.add(name)
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError(f'{name} service unavailable')
+        req = SetParameters.Request()
+        req.parameters = [Parameter('enabled', value=enabled).to_parameter_msg]
+        future = client.call_async(req)
+        deadline = time.monotonic() + 5.0
+        while not future.done():
+            if not rclpy.ok() or time.monotonic() >= deadline:
+                raise RuntimeError(f'{name} timeout')
+            time.sleep(0.05)
+        response = future.result()
+        if(len(response.results) != 1 or not response.results[0].successful):
+            raise RuntimeError(f'{name} parameter change failed')
+        if not enabled:
+            self.active_detectors.discard(name)
+        self.get_logger().info(f'[PERCEPTION] {name}: {enabled}')
+
+    def run_with_perception(self, target):
+        try:
+            target()
+        except Exception as e:
+            self.get_logger().error(str(e))
+            self.scenario_running = True
+        finally:
+            try:
+                if self.parking_in_progress:
+                   self.target_marker_pub.publish(Int32(data=-1))
+                   self.scenario_running = True
+                   self.get_logger().error('Parking stop requested. Check robot.')
+                else:
+                    for name in tuple(self.active_detectors):
+                        try:
+                            self.set_detector(name, False)
+                        except Exception as e:
+                            self.get_logger().error(str(e))
+                            self.scenario_running = True
+            finally:
+                self.perception_worker_active = False
+    
     def safe_backup(self):
 
         def wait_future(future, timeout):
@@ -398,10 +455,12 @@ class Core(Node):
         self.get_logger().info('Navigation to A completed.')
 
         # 3. Pick 마커 탐색 및 Parking
+        self.set_detector('aruco', True)
         marker_msg = Int32()
         marker_msg.data = target_marker_id
 
         self.parking_event.clear()
+        self.parking_in_progress = True
         self.target_marker_pub.publish(marker_msg)
 
         if not self.parking_event.wait(timeout=90.0):
@@ -419,7 +478,7 @@ class Core(Node):
             self.get_logger().error('check robot state before restarting Core.')
             return
         pick_msg = String()
-        pick_msg.data = (f'pick_target:{object_name}:' f'{target.x}:{target.y}:{target.z}')
+        pick_msg.data = (f'pick_virtual:{object_name}:' f'{target.x}:{target.y}:{target.z}')
 
         self.manipulator_event.clear()
         self.manipulator_pub.publish(pick_msg)
@@ -430,6 +489,7 @@ class Core(Node):
             return
 
         self.get_logger().info('Pick completed.')
+        self.set_detector('aruco', False)
 
         try:
             self.safe_backup()
@@ -472,10 +532,12 @@ class Core(Node):
         self.get_logger().info('Navigation to C completed.')
 
         # 6. Place 마커 탐색 및 Parking
+        self.set_detector('aruco', True)
         goal_marker_msg = Int32()
         goal_marker_msg.data = goal_marker_id
 
         self.parking_event.clear()
+        self.parking_in_progress = True
         self.target_marker_pub.publish(goal_marker_msg)
 
         if not self.parking_event.wait(timeout=90.0):
@@ -654,7 +716,7 @@ class Core(Node):
             navigate(goal_pose_list, 'B')
 
             # 5. Virtual Marker 최초 인식
-
+            self.set_detector('yolo', True)
             self.virtual_status = {}
 
             selection_since = self.get_clock().now().nanoseconds
@@ -678,7 +740,7 @@ class Core(Node):
             )
 
             # 6. Virtual Marker Parking
-
+            
             marker_msg = Int32()
             marker_msg.data = target_marker_id
 
@@ -736,12 +798,14 @@ class Core(Node):
                 Int32(data=-1)
             )
 
+            self.set_detector('yolo', False)
             self.safe_backup()
 
             # 8. C 위치 이동
             navigate(end_pose_list, 'C')
 
             # 9. 실제 ArUco Parking
+            self.set_detector('aruco', True)
             parking(goal_marker_id)
 
             # 10. Place

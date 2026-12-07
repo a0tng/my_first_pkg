@@ -34,6 +34,7 @@ class YoloSamDetect(Node):
         self.declare_parameter('target_class', '')
         self.declare_parameter('yolo_model', 'yolov8n.pt')
         self.declare_parameter('sam_model', 'sam2.1_t.pt')
+        self.declare_parameter('enabled', True)
 
         os.makedirs(WEIGHT_DIR, exist_ok=True)
         os.chdir(WEIGHT_DIR)
@@ -81,6 +82,8 @@ class YoloSamDetect(Node):
 
     def on_image(self, msg):
 
+        if not self.get_parameter('enabled').value:
+            return
         frame = self.bridge.compressed_imgmsg_to_cv2(
             msg,
             desired_encoding='bgr8'

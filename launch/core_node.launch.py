@@ -57,6 +57,7 @@ def generate_launch_description():
         ]),
         launch_arguments={
             'marker_size': marker_size,
+            'tracker_enabled': 'false'
         }.items(),
     )
 
@@ -121,6 +122,7 @@ def generate_launch_description():
             '--ros-args',
             '-p', 'image_topic:=/camera/image_raw/compressed',
             '-p', 'target_class:=bottle',
+            '-p', 'enabled:=false',
         ],
         condition=IfCondition(enable_scenario2),
         output='screen',
