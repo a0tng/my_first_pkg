@@ -155,8 +155,6 @@ class ArUcoTracker(Node):
             img_msg.header.stamp
         )
 
-        self.tracking_markers(cv_gray, img_msg.header.stamp)
-
     def tracking_markers(self, cv_gray, stamp):
         corners, marker_ids, _ = cv2.aruco.detectMarkers(
             cv_gray, self.marker_dict, parameters=self.ar_param
