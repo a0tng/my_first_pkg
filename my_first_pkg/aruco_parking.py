@@ -176,147 +176,147 @@ class ArUcoParking(Node):
 
         self.is_marker_pose_received = True
 
-def _run(self):
+    def _run(self):
 
-    if self.marker_frame is None:
-        return
-
-    seq = self.current_parking_sequence
-    PS = self.ParkingSequence
-    NS = self.NearbySequence
-
-    # Parking 완료 처리
-    if seq == PS.initialization.value:
-        self.fn_parking()
-        return
-
-    # Virtual Marker 기존 방식 유지
-    if self.target_marker_id == 200:
-        if not self.is_marker_pose_received:
-            self.fn_stop()
+        if self.marker_frame is None:
             return
 
-        self.fn_parking()
-        return
+        seq = self.current_parking_sequence
+        PS = self.ParkingSequence
+        NS = self.NearbySequence
 
-    # 실제 로봇 Odometry 유효성 확인
-    odom_age = (
-        self.get_clock().now().nanoseconds
-        - self.odom_stamp_ns
-    ) / 1e9
-
-    if (
-        not self.is_odom_received
-        or time.monotonic() - self.odom_time > 0.5
-        or not 0.0 <= odom_age <= 0.5
-    ):
-        self.fn_stop()
-        return
-
-    # 최초 마커 탐색
-    if seq == PS.search_parking_lot.value:
-        self.fn_parking()
-        return
-
-    # 중간 이동은 기존 Odometry 기반 동작 유지
-    if seq == PS.move_nearby_parking_lot.value:
-
-        needs_marker = (
-            self.current_nearby_sequence
-            == NS.initial_turn.value
-            and not self.is_triggered
-        )
-
-        if not needs_marker:
+        # Parking 완료 처리
+        if seq == PS.initialization.value:
             self.fn_parking()
             return
 
-    # 마커 상실 시 재탐색
-    if not self.is_marker_pose_received:
-        self.recover_marker()
-        return
+        # Virtual Marker 기존 방식 유지
+        if self.target_marker_id == 200:
+            if not self.is_marker_pose_received:
+                self.fn_stop()
+                return
 
-    # 마커 재인식 성공
-    if self.recovery_start is not None:
-        self.fn_stop()
-        self.recovery_start = None
-        self.get_logger().info('Marker reacquired')
-        return
-
-    self.fn_parking()
-    
-def recover_marker(self):
-
-    now = time.monotonic()
-
-    if self.recovery_start is None:
-
-        self.fn_stop()
-
-        if self.recovery_attempts >= 2:
+            self.fn_parking()
             return
 
-        self.recovery_attempts += 1
-        self.recovery_start = now
-        self.recovery_yaw = self.robot_2d_theta
-        self.recovery_phase = 0
+        # 실제 로봇 Odometry 유효성 확인
+        odom_age = (
+            self.get_clock().now().nanoseconds
+            - self.odom_stamp_ns
+        ) / 1e9
 
-        self.recovery_direction = (
-            1.0 if self.marker_2d_pose_y >= 0
-            else -1.0
-        )
-
-        self.get_logger().warn(
-            'Marker lost. Starting recovery.'
-        )
-        return
-
-    elapsed = now - self.recovery_start
-
-    # 재탐색 시간 제한
-    if elapsed > 8.0:
-        self.fn_stop()
-        return
-
-    # 일시적인 검출 실패에 대비해 잠시 정지
-    if elapsed < 0.4:
-        self.fn_stop()
-        return
-
-    delta = (
-        self.robot_2d_theta - self.recovery_yaw
-    ) * self.recovery_direction
-
-    limit = math.radians(15)
-
-    twist = Twist()
-    twist.linear.x = 0.0
-
-    # 마지막 마커 방향으로 탐색
-    if self.recovery_phase == 0:
-
-        if delta >= limit:
-            self.recovery_phase = 1
+        if (
+            not self.is_odom_received
+            or time.monotonic() - self.odom_time > 0.5
+            or not 0.0 <= odom_age <= 0.5
+        ):
             self.fn_stop()
             return
 
-        twist.angular.z = (
-            0.15 * self.recovery_direction
-        )
+        # 최초 마커 탐색
+        if seq == PS.search_parking_lot.value:
+            self.fn_parking()
+            return
 
-    # 반대 방향으로 탐색
-    else:
+        # 중간 이동은 기존 Odometry 기반 동작 유지
+        if seq == PS.move_nearby_parking_lot.value:
 
-        if delta <= -limit:
+            needs_marker = (
+                self.current_nearby_sequence
+                == NS.initial_turn.value
+                and not self.is_triggered
+            )
+
+            if not needs_marker:
+                self.fn_parking()
+                return
+
+        # 마커 상실 시 재탐색
+        if not self.is_marker_pose_received:
+            self.recover_marker()
+            return
+
+        # 마커 재인식 성공
+        if self.recovery_start is not None:
+            self.fn_stop()
+            self.recovery_start = None
+            self.get_logger().info('Marker reacquired')
+            return
+
+        self.fn_parking()
+        
+    def recover_marker(self):
+
+        now = time.monotonic()
+
+        if self.recovery_start is None:
+
+            self.fn_stop()
+
+            if self.recovery_attempts >= 2:
+                return
+
+            self.recovery_attempts += 1
+            self.recovery_start = now
+            self.recovery_yaw = self.robot_2d_theta
+            self.recovery_phase = 0
+
+            self.recovery_direction = (
+                1.0 if self.marker_2d_pose_y >= 0
+                else -1.0
+            )
+
+            self.get_logger().warn(
+                'Marker lost. Starting recovery.'
+            )
+            return
+
+        elapsed = now - self.recovery_start
+
+        # 재탐색 시간 제한
+        if elapsed > 8.0:
             self.fn_stop()
             return
 
-        twist.angular.z = (
-            -0.15 * self.recovery_direction
-        )
+        # 일시적인 검출 실패에 대비해 잠시 정지
+        if elapsed < 0.4:
+            self.fn_stop()
+            return
 
-    # 기존 LiDAR 충돌 검사 적용
-    self.safe_publish(twist)
+        delta = (
+            self.robot_2d_theta - self.recovery_yaw
+        ) * self.recovery_direction
+
+        limit = math.radians(15)
+
+        twist = Twist()
+        twist.linear.x = 0.0
+
+        # 마지막 마커 방향으로 탐색
+        if self.recovery_phase == 0:
+
+            if delta >= limit:
+                self.recovery_phase = 1
+                self.fn_stop()
+                return
+
+            twist.angular.z = (
+                0.15 * self.recovery_direction
+            )
+
+        # 반대 방향으로 탐색
+        else:
+
+            if delta <= -limit:
+                self.fn_stop()
+                return
+
+            twist.angular.z = (
+                -0.15 * self.recovery_direction
+            )
+
+        # 기존 LiDAR 충돌 검사 적용
+        self.safe_publish(twist)
 
     def fn_parking(self):
         if self.current_parking_sequence == self.ParkingSequence.search_parking_lot.value:
