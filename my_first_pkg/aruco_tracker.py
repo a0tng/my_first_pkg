@@ -50,7 +50,17 @@ class ArUcoTracker(Node):
             self.ar_param = cv2.aruco.DetectorParameters_create()
         else:
             self.ar_param = cv2.aruco.DetectorParameters()
+        
+        
+        if hasattr(cv2.aruco, 'DetectorParameters_create'):
+            self.ar_param = cv2.aruco.DetectorParameters_create()
+        else:
+            self.ar_param = cv2.aruco.DetectorParameters()
 
+        self.ar_param.cornerRefinementMethod = (
+            cv2.aruco.CORNER_REFINE_SUBPIX
+        )
+        
         self.bridge = CvBridge()
         self.br = TransformBroadcaster(self)
 
@@ -82,14 +92,24 @@ class ArUcoTracker(Node):
         self.distortion = np.array(self.camera_info_msg.d)
         self.destroy_subscription(self.sub_camera_info)
 
+    
     def image_callback(self, img_msg: CompressedImage):
+
         if not self.get_parameter('enabled').value:
             return
+
         if self.camera_info_msg is None:
-            self.get_logger().warn('No camera info')
+            self.get_logger().warn(
+                'No camera info',
+                throttle_duration_sec=2.0
+            )
             return
+
         np_arr = np.frombuffer(img_msg.data, dtype=np.uint8)
         cv_gray = cv2.imdecode(np_arr, cv2.IMREAD_GRAYSCALE)
+
+        if cv_gray is None:
+            return
 
         self.tracking_markers(cv_gray, img_msg.header.stamp)
 
