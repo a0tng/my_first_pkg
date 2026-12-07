@@ -48,6 +48,8 @@ def fmt(q):
 def log_joints(robot, label):
     LOG.info(f'  [{label}] 현재 arm = {fmt(current(robot))}, gripper = {fmt(current(robot, "gripper"))}')
 
+class PlanningFailed(RuntimeError):
+    pass
 
 def plan_exec(robot, comp, label, execute=True, attempts=1):
     """계획 → (선택) 실행. 성공하면 계획 결과, 실패하면 None."""
@@ -64,7 +66,7 @@ def plan_exec(robot, comp, label, execute=True, attempts=1):
     LOG.info(f'[{label}] plan={"OK" if ok else "FAIL"} (try {k + 1}/{attempts}, plan {t_plan:.2f}s, {n} pts) '
              f'exec={ex if execute else "(계획만)"}')
     if not ok:
-        raise RuntimeError(f'[{label}] 계획 실패')
+        raise PlanningFailed(f'[{label}] 계획 실패')
     if execute and ex != 'SUCCEEDED':
         raise RuntimeError(f'[{label}] 실행 실패: {ex}')
     return res
@@ -179,7 +181,7 @@ def approach1_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.05
+    pp.position.x = target.point.x + (0.0 if ctx.get('physical_target', False) else 0.05)
     pp.position.y = target.point.y
     pp.position.z = target.point.z + 0.08
     pp.orientation.w = 1.0
@@ -225,7 +227,7 @@ def approach2_position(ctx):
     pc.link_name = EE
     pc.constraint_region.primitives.append(SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005]))
     pp = Pose()
-    pp.position.x = target.point.x + 0.08
+    pp.position.x = target.point.x + (0.0 if ctx.get('physical_target', False) else 0.08)
     pp.position.y = target.point.y
     pp.position.z = target.point.z + 0.18
     pp.orientation.w = 1.0
@@ -325,23 +327,41 @@ class ManipulatorControl(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
+    
     def control_callback(self, msg: String):
-        parts = msg.data.split(':',1)
+
+        parts = msg.data.split(':', 1)
         command = parts[0]
-        if command == 'pick_virtual':
+
+        self.ctx['physical_target'] = False
+
+        if command in (
+            'pick_virtual',
+            'pick_physical',
+            'place_physical'
+        ):
 
             try:
+
                 object_name, x, y, z = parts[1].split(':')
 
-                x, y, z = float(x), float(y), float(z)
+                x = float(x)
+                y = float(y)
+                z = float(z)
 
-                if not all(math.isfinite(v) for v in (x, y, z)):
+                if not all(
+                    math.isfinite(v)
+                    for v in (x, y, z)
+                ):
                     raise ValueError('Invalid target coordinate')
 
                 target = PointStamped()
 
                 target.header.frame_id = FRAME
-                target.header.stamp = self.get_clock().now().to_msg()
+
+                target.header.stamp = (
+                    self.get_clock().now().to_msg()
+                )
 
                 target.point.x = x
                 target.point.y = y
@@ -349,56 +369,115 @@ class ManipulatorControl(Node):
 
                 self.ctx['target_position'] = target
 
-                command = 'pick_target'
+                self.ctx['physical_target'] = (
+                    command != 'pick_virtual'
+                )
+
+                if command == 'place_physical':
+                    command = 'place_target'
+
+                else:
+                    command = 'pick_target'
 
             except (ValueError, IndexError) as e:
+
                 self.get_logger().error(str(e))
-                self.pub.publish(Bool(data=False))
+
+                self.pub.publish(
+                    Bool(data=False)
+                )
+
                 return
 
         elif len(parts) == 2:
+
             object_name = parts[1]
+
         else:
+
             object_name = 'object1'
+
         self.ctx['object_name'] = object_name
 
         if command == 'pick_target':
+
             sequence = ['1', '2', '3', '4', '5']
+
         elif command == 'place_target':
+
             sequence = ['6', '7', '8']
+
         else:
-            self.get_logger().warn(f'Unknown command: {msg.data}')
+
+            self.get_logger().warn(
+                f'Unknown command: {msg.data}'
+            )
+
             return
-        
-        result = Bool()
 
         try:
+
             for step in sequence:
-                STEPS[step](self.ctx)
-            result.data = True
-        except Exception as e:
-            self.get_logger().error(str(e))
-            result.data = False
-        self.pub.publish(result)
 
+                STEPS[step](self.ctx)
+
+            self.pub.publish(
+                Bool(data=True)
+            )
+
+        except PlanningFailed as e:
+
+            self.get_logger().error(str(e))
+
+            # 계획 실패 시 팔을 안전한 주행 자세로 복귀
+            try:
+
+                home(self.ctx)
+
+            except Exception as recovery_error:
+
+                self.get_logger().error(
+                    f'Home recovery failed: {recovery_error}'
+                )
+
+                # 팔의 안전한 자세를 확인하지 못했으므로
+                # Core가 차체를 이동시키지 않도록 한다.
+                return
+
+            self.pub.publish(
+                Bool(data=False)
+            )
+
+        except Exception as e:
+
+            self.get_logger().error(
+                f'Manipulator execution error: {e}'
+            )
+
+            # 실제 실행 종료 여부가 불명확한 경우
+            # 다음 차체 이동을 허용하지 않는다.
+
+    
     def marker_callback(self, msg):
+
         try:
+
             target = self.tf_buffer.transform(
                 msg,
                 FRAME,
-                timeout=Duration(seconds=1.0)
+                timeout=Duration(seconds=0.0)
             )
+
             self.marker_position = target
+
             self.ctx['target_position'] = target
 
-            self.get_logger().info(
-                f'ArUco target ({FRAME}): '
-                f'x={target.point.x:.3f} '
-                f'y={target.point.y:.3f} '
-                f'z={target.point.z:.3f}'
-            )
         except Exception as e:
-            self.get_logger().warn(f'ArUco TF transform failed: {e}')
+
+            self.get_logger().warn(
+                f'ArUco TF transform failed: {e}',
+                throttle_duration_sec=1.0
+            )
 
 # ---------------------------------------------------------------- main
 def main():
