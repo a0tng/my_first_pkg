@@ -84,7 +84,29 @@ class LlmCmd(Node):
         else:
             command = scenario
 
-        self.pub.publish(String(data=command))
+        deadline = time.monotonic() + 10.0
+
+        while (
+            rclpy.ok()
+            and self.pub.get_subscription_count() == 0
+        ):
+
+            if time.monotonic() >= deadline:
+
+                self.get_logger().error(
+                    'Core subscriber unavailable'
+                )
+
+                return
+
+            time.sleep(0.1)
+
+        if not rclpy.ok():
+            return
+
+        self.pub.publish(
+            String(data=command)
+        )
 
         self.get_logger().info(
             f'Selected scenario: {command}')
