@@ -81,12 +81,41 @@ class ArUcoTracker(Node):
         self.target_marker_id = msg.data
         self.get_logger().info(f'Target marker ID selected: {self.target_marker_id}')
 
+    
     def camera_info_callback(self, camera_info_msg):
-        self.camera_info_msg = camera_info_msg
-        self.intrinsic_mat = np.reshape(np.array(self.camera_info_msg.k), (3, 3))
-        self.distortion = np.array(self.camera_info_msg.d)
-        self.destroy_subscription(self.sub_camera_info)
 
+        k = np.asarray(
+            camera_info_msg.k,
+            dtype=float
+        ).reshape(3, 3)
+
+        d = np.asarray(
+            camera_info_msg.d,
+            dtype=float
+        )
+
+        if (
+            camera_info_msg.width <= 0
+            or camera_info_msg.height <= 0
+            or not np.all(np.isfinite(k))
+            or not np.all(np.isfinite(d))
+            or k[0, 0] <= 0.0
+            or k[1, 1] <= 0.0
+            or not np.isclose(k[2, 2], 1.0)
+            or d.size not in (0, 4, 5, 8, 12, 14)
+            or camera_info_msg.distortion_model
+            not in ('', 'plumb_bob', 'rational_polynomial')
+        ):
+            self.camera_info_msg = None
+            self.get_logger().warn(
+                'Invalid camera calibration',
+                throttle_duration_sec=2.0
+            )
+            return
+
+        self.camera_info_msg = camera_info_msg
+        self.intrinsic_mat = k
+        self.distortion = d
     
     def image_callback(self, img_msg: CompressedImage):
 
@@ -105,6 +134,26 @@ class ArUcoTracker(Node):
 
         if cv_gray is None:
             return
+
+        height, width = cv_gray.shape[:2]
+
+        if (
+            width != self.camera_info_msg.width
+            or height != self.camera_info_msg.height
+        ):
+            self.get_logger().warn(
+                f'CameraInfo mismatch: '
+                f'image={width}x{height}, '
+                f'info={self.camera_info_msg.width}x'
+                f'{self.camera_info_msg.height}',
+                throttle_duration_sec=2.0
+            )
+            return
+
+        self.tracking_markers(
+            cv_gray,
+            img_msg.header.stamp
+        )
 
         self.tracking_markers(cv_gray, img_msg.header.stamp)
 
