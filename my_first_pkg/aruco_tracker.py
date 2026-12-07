@@ -6,6 +6,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import CameraInfo
 from sensor_msgs.msg import CompressedImage
@@ -33,7 +34,7 @@ class ArUcoTracker(Node):
             CompressedImage,
             '/camera/image_raw/compressed',
             self.image_callback,
-            qos_profile_sensor_data
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
             )
 
 
@@ -71,10 +72,6 @@ class ArUcoTracker(Node):
             10
         )
 
-    def image_callback(self, img_msg: CompressedImage):
-        if not self.get_parameter('enabled').value:
-            return
-
     def target_marker_callback(self, msg: Int32):
         self.target_marker_id = msg.data
         self.get_logger().info(f'Target marker ID selected: {self.target_marker_id}')
@@ -86,10 +83,11 @@ class ArUcoTracker(Node):
         self.destroy_subscription(self.sub_camera_info)
 
     def image_callback(self, img_msg: CompressedImage):
+        if not self.get_parameter('enabled').value:
+            return
         if self.camera_info_msg is None:
             self.get_logger().warn('No camera info')
             return
-
         np_arr = np.frombuffer(img_msg.data, dtype=np.uint8)
         cv_gray = cv2.imdecode(np_arr, cv2.IMREAD_GRAYSCALE)
 

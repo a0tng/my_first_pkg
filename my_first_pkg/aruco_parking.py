@@ -163,12 +163,16 @@ class ArUcoParking(Node):
     def _run(self):
         if self.marker_frame is None:
             return
+        self.get_logger().info(f'Parking: valid={self.is_marker_pose_received}, ' f'x={self.marker_2d_pose_x: .3f}, ' f'y={self.marker_2d_pose_y: .3f}', throttle_duration_sec=1.0)
+        seq = self.current_parking_sequence
         if not self.is_marker_pose_received:
             if(
                 self.target_marker_id == 200
-                or self.current_parking_sequence
-                != self.ParkingSequence.search_parking_lot.value
+                or seq not in(self.ParkingSequence.search_parking_lot.value, self.ParkingSequence.move_nearby_parking_lot.value)
             ):
+                self.fn_stop()
+                return
+            if(seq == self.ParkingSequence.move_nearby_parking_lot.value and (not self.is_odom_received or not self.is_triggered and self.current_nearby_sequence == self.NearbySequence.initial_turn.value)):
                 self.fn_stop()
                 return
         self.fn_parking()
@@ -304,6 +308,7 @@ class ArUcoParking(Node):
         return False
 
     def seq_parking(self):
+       
         if not self.is_marker_pose_received:
             self.fn_stop()
             return False
@@ -330,6 +335,7 @@ class ArUcoParking(Node):
 
     def safe_publish(self, twist):
         if(self.scan_points is None or time.monotonic() - self.scan_time > 0.5):
+            self.get_logger().warn('Stopped: Marker pose unavailable', throttle_duration_sec=1.0)
             self.fn_stop()
             return
         x, y = self.scan_points

@@ -472,7 +472,7 @@ class Core(Node):
 
         # 4. Pick
         try:
-            self.safe_forward()
+            #self.safe_forward()
             since = self.get_clock().now().nanoseconds
             target = self.get_fresh_marker(target_marker_id, since)
         except Exception as e:
