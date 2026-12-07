@@ -763,8 +763,7 @@ class Core(Node):
 
         self.manipulator_pub.publish(msg)
 
-        if not self.manipulator_event.wait(timeout=60.0):
-
+       if (not self.manipulator_event.wait(timeout=60.0) or not self.manipulator_result):
             raise RuntimeError(
                 'Manipulator completion unknown. Stop base motion.'
             )
@@ -1003,7 +1002,7 @@ class Core(Node):
             self.target_marker_pub.publish(
                 Int32(data=marker_id))
 
-            if not self.parking_event.wait(timeout=90.0):
+            if (not self.parking_event.wait(timeout=20.0) or not self.parking_result):
                 raise RuntimeError(
                     f'Parking {marker_id} timeout')
             self.parking_in_progress = False
@@ -1015,7 +1014,7 @@ class Core(Node):
             self.manipulator_pub.publish(
                 String(data=f'{command}:{object_name}'))
 
-            if not self.manipulator_event.wait(timeout=30.0):
+            if (not self.manipulator_event.wait(timeout=60.0) or not self.manipulator_result):
                 raise RuntimeError(f'{command} timeout')
 
         try:
@@ -1142,7 +1141,7 @@ class Core(Node):
 
             self.target_marker_pub.publish(marker_msg)
 
-            if not self.parking_event.wait(timeout=90.0):
+            if (not self.parking_event.wait(timeout=20.0) or not self.parking_result):
                 raise RuntimeError(
                     'Pick parking timeout'
                 )
@@ -1182,7 +1181,7 @@ class Core(Node):
 
             self.manipulator_pub.publish(pick_msg)
 
-            if not self.manipulator_event.wait(timeout=30.0):
+            if (not self.manipulator_event.wait(timeout=60.0) or not self.manipulator_result):
                 raise RuntimeError('Pick timeout')
 
             self.get_logger().info('Pick completed.')
@@ -1191,7 +1190,8 @@ class Core(Node):
             )
 
             self.set_detector('yolo', False)
-            self.safe_backup()
+            if not self.safe_backup():
+              self.get_logger().warn('Backup failed. Continue navigation.')
 
             # 8. C 위치 이동
             navigate(end_pose_list, 'C')
