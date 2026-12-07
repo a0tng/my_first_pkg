@@ -17,7 +17,7 @@ from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose, BackUp, DriveOnHeading
 from tf2_ros import Buffer, TransformListener, TransformException
 from geometry_msgs.msg import Twist
-from sensor_msgs import LaserScan
+from sensor_msgs.msg import LaserScan
 from rclpy.qos import qos_profile_sensor_data
 from scipy.spatial.transform import Rotation
 from rclpy.time import Time
