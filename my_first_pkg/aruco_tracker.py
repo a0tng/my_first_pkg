@@ -56,6 +56,16 @@ class ArUcoTracker(Node):
             cv2.aruco.CORNER_REFINE_SUBPIX
         )
         
+        # Small-marker contrast fallback, only every second missed frame.
+        self.clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        self.miss_count = 0
+        half = self.marker_size / 2.0
+        # IPPE_SQUARE requires this exact corner order.
+        self.obj_points = np.array([
+            [-half, half, 0.0], [half, half, 0.0],
+            [half, -half, 0.0], [-half, -half, 0.0]
+        ], dtype=np.float64)
+
         self.bridge = CvBridge()
         self.br = TransformBroadcaster(self)
 
@@ -79,6 +89,7 @@ class ArUcoTracker(Node):
 
     def target_marker_callback(self, msg: Int32):
         self.target_marker_id = msg.data
+        self.miss_count = 0
         self.get_logger().info(f'Target marker ID selected: {self.target_marker_id}')
 
     
@@ -155,10 +166,81 @@ class ArUcoTracker(Node):
             img_msg.header.stamp
         )
 
+    def estimate_pose_stable(self, corner):
+        """Choose a finite, front-facing, positive-depth planar PnP solution.
+        The parking node performs temporal normal filtering in odom, not camera.
+        """
+        img = np.asarray(corner, dtype=np.float64).reshape(4, 2)
+        if not np.all(np.isfinite(img)):
+            return None
+
+        def candidate(rvec, tvec):
+            r = np.asarray(rvec, dtype=float).reshape(3)
+            t = np.asarray(tvec, dtype=float).reshape(3)
+            if not np.all(np.isfinite(r)) or not np.all(np.isfinite(t)):
+                return None
+            rot, _ = cv2.Rodrigues(r)
+            camera_points = (rot @ self.obj_points.T).T + t
+            if np.any(camera_points[:, 2] <= 0.0) or np.dot(rot[:, 2], t) >= 0.0:
+                return None
+            projected, _ = cv2.projectPoints(self.obj_points, r, t,
+                                             self.intrinsic_mat, self.distortion)
+            error = float(np.sqrt(np.mean(np.sum(
+                (projected.reshape(4, 2) - img) ** 2, axis=1))))
+            if not np.isfinite(error):
+                return None
+            return error, r, t
+
+        try:
+            if hasattr(cv2, 'solvePnPGeneric') and hasattr(cv2, 'SOLVEPNP_IPPE_SQUARE'):
+                result = cv2.solvePnPGeneric(
+                    self.obj_points, img, self.intrinsic_mat, self.distortion,
+                    flags=cv2.SOLVEPNP_IPPE_SQUARE)
+                if result[0]:
+                    options = [candidate(r, t) for r, t in zip(result[1], result[2])]
+                    options = [c for c in options if c is not None]
+                    if options:
+                        _, r, t = min(options, key=lambda c: c[0])
+                        return r, t
+        except (cv2.error, ValueError):
+            pass
+
+        # Compatibility and degenerate IPPE cases: keep existing estimator.
+        try:
+            rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
+                [corner], self.marker_size, self.intrinsic_mat, self.distortion)
+            result = candidate(rvecs[0][0], tvecs[0][0])
+            if result is not None:
+                return result[1], result[2]
+        except (cv2.error, ValueError, IndexError, TypeError):
+            pass
+        return None
+
     def tracking_markers(self, cv_gray, stamp):
         corners, marker_ids, _ = cv2.aruco.detectMarkers(
             cv_gray, self.marker_dict, parameters=self.ar_param
         )
+        # Preserve original detections; add only previously missing IDs.
+        ids = [] if marker_ids is None else [int(x) for x in marker_ids.flatten()]
+        missing = not ids or (self.target_marker_id is not None and
+                              self.target_marker_id >= 0 and self.target_marker_id not in ids)
+        if missing:
+            self.miss_count += 1
+            if self.miss_count % 2 == 0:
+                extra_corners, extra_ids, _ = cv2.aruco.detectMarkers(
+                    self.clahe.apply(cv_gray), self.marker_dict, parameters=self.ar_param)
+                if extra_ids is not None:
+                    corners = list(corners) if corners is not None else []
+                    for corner, mid in zip(extra_corners, extra_ids.flatten()):
+                        mid = int(mid)
+                        if mid not in ids:
+                            corners.append(corner)
+                            ids.append(mid)
+                    if ids:
+                        marker_ids = np.asarray(ids, dtype=np.int32).reshape(-1, 1)
+        else:
+            self.miss_count = 0
+
         if marker_ids is None:
             visible_msg = Int32MultiArray()
             visible_msg.data = []
@@ -170,14 +252,13 @@ class ArUcoTracker(Node):
         visible_msg.data = visible_ids
         self.visible_markers_pub.publish(visible_msg)
 
-        rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-            corners, self.marker_size, self.intrinsic_mat, self.distortion
-        )
         R_corr = Rotation.from_euler('xyz', [-np.pi/2, 0, -np.pi/2]).as_matrix()
 
         for i, marker_id in enumerate(marker_ids.flatten()):
-            tvec = tvecs[i][0]
-            rvec = rvecs[i][0]
+            estimate = self.estimate_pose_stable(corners[i])
+            if estimate is None:
+                continue
+            rvec, tvec = estimate
 
             R_marker, _ = cv2.Rodrigues(rvec)
             R_corrected = R_corr @ R_marker

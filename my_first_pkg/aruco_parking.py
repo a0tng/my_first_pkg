@@ -27,8 +27,14 @@ from tf2_ros import (
 class ArUcoParking(Node):
 
     SEARCH_TIMEOUT = 3.0
+    SEARCH_SWEEP_ANGLE = math.radians(15.0)
+    SEARCH_SWEEP_SPEED = 0.25
+    SEARCH_SWEEP_TOL = math.radians(2.0)
+    SEARCH_SWEEP_DWELL = 0.5
+    SEARCH_SWEEP_TIMEOUT = 12.0
     PARKING_TIMEOUT = 15.0
-    PARKING_DISTANCE = 0.24
+    PARKING_DISTANCE = 0.20
+    VIRTUAL_PARKING_DISTANCE = 0.24
     LOCK_TIMEOUT = 20.0
     
     OBJECT_OFFSET = 0.08
@@ -41,6 +47,14 @@ class ArUcoParking(Node):
 
     FORWARD_SPEED = 0.03
     FORWARD_TIME = 2.0
+    FORWARD_DISTANCE = 0.06
+    FORWARD_DISTANCE_TOL = 0.005
+    FORWARD_ODOM_MAX_AGE = 0.5
+
+    # Forward 전용 충돌 설정 (기존 유효 제한값 유지)
+    FORWARD_FRONT_MIN = 0.12
+    FORWARD_LIDAR_MARGIN = 0.03
+    FORWARD_PREDICTION_TIME = 0.4
 
     BACKUP_SPEED = -0.05
     BACKUP_TIME = 2.0
@@ -95,9 +109,14 @@ class ArUcoParking(Node):
         self.selected_stamp = 0
 
         self.search_end = 0.0
+        self.search_origin_yaw = None
+        self.search_leg = 0
+        self.search_dwell_until = None
+        self.search_turn_unresolved = False
         self.parking_end = 0.0
 
         self.motion_speed = 0.0
+        self.motion_origin = None
         self.motion_duration = 0.0
         self.motion_end = None
         self.motion_last = None
@@ -203,10 +222,13 @@ class ArUcoParking(Node):
 
         # Parking에서 검출된 장애물을
         # 현재 LiDAR 데이터로 다시 확인
+        is_forward = self.mode == 'motion' and v > 0.0
+
         if v > 0.0 and self.front_blocked:
 
             if self.blocked_points is None or len(x) == 0:
                 self.stop()
+                self.get_logger().warn('Previous obstacle not observable')
                 return False
 
             points = np.column_stack((x, y))
@@ -225,6 +247,7 @@ class ArUcoParking(Node):
                 np.min(distances, axis=1) > 0.03
             ):
                 self.stop()
+                self.get_logger().warn('Previous obstacle match lost')
                 return False
 
             self.blocked_points = points[nearest].copy()
@@ -233,19 +256,20 @@ class ArUcoParking(Node):
                 self.scan_stamp
             ).nanoseconds
 
-        front = 0.12
+        front = self.FORWARD_FRONT_MIN if is_forward else 0.12
         rear = 0.217
         side = 0.173
+        margin = self.FORWARD_LIDAR_MARGIN if is_forward else 0.03
+        horizon = self.FORWARD_PREDICTION_TIME if is_forward else 0.4
 
-        # 전진 시 LiDAR 최소 측정거리보다
-        # 먼저 정지할 수 있도록 여유 확보
+        # LiDAR 최소 측정거리 및 기존 안전여유 유지
         if v > 0.0 or abs(w) > 0.001:
             front = max(
                 front,
-                max(self.scan_min, 0.16) - 0.024 + 0.03
+                max(self.scan_min, 0.16) - 0.024 + margin
             )
 
-        for t in np.linspace(0.0, 0.4, 5):
+        for t in np.linspace(0.0, horizon, 5):
 
             theta = w * t
 
@@ -292,7 +316,10 @@ class ArUcoParking(Node):
                 self.stop()
 
                 self.get_logger().warn(
-                    'Collision detected',
+                    (f'Forward collision: front={front:.3f}m, '
+                     f'limit={front + v * horizon:.3f}m, '
+                     f'horizon={horizon:.2f}s'
+                     if is_forward else 'Collision detected'),
                     throttle_duration_sec=1.0
                 )
 
@@ -345,6 +372,10 @@ class ArUcoParking(Node):
             return
 
         self.target = msg.data
+        self.search_origin_yaw = None
+        self.search_leg = 0
+        self.search_dwell_until = None
+        self.search_turn_unresolved = False
 
         self.selected_stamp = (
             self.get_clock().now().nanoseconds
@@ -391,6 +422,13 @@ class ArUcoParking(Node):
 
         if request.data:
 
+            if self.search_turn_unresolved:
+                self.stop()
+                response.success = False
+                response.message = 'Search heading recovery unconfirmed'
+                self.get_logger().warn(response.message)
+                return response
+
             self.motion_speed = self.FORWARD_SPEED
             self.motion_duration = self.FORWARD_TIME
 
@@ -401,6 +439,7 @@ class ArUcoParking(Node):
 
         self.motion_end = None
         self.motion_last = None
+        self.motion_origin = None
         self.motion_requested_at = time.monotonic()
         self.mode = 'motion'
 
@@ -495,7 +534,12 @@ class ArUcoParking(Node):
             if (
                 len(self.lock_samples) >= self.LOCK_SAMPLE_COUNT
                 or elapsed >= self.LOCK_SAMPLE_WAIT
-                or now >= self.search_end - 0.15
+                or now >= (
+                    self.search_end
+                    + (self.SEARCH_SWEEP_TIMEOUT
+                       if self.search_origin_yaw is not None else 0.0)
+                    - 0.15
+                )
             ):
 
                 samples = self.lock_samples
@@ -627,19 +671,85 @@ class ArUcoParking(Node):
 
         return p, n
 
+    # ---------------- 최초 인식 실패 후 제한 탐색 ----------------
+
+    def search_sweep_tick(self, base, now):
+
+        _, rot = self.unpack(base)
+        axis = rot.apply([1.0, 0.0, 0.0])
+        yaw = math.atan2(axis[1], axis[0])
+
+        if self.search_origin_yaw is None:
+            self.search_origin_yaw = yaw
+            self.search_turn_unresolved = True
+            self.get_logger().info('Initial search failed: +/-15 deg sweep')
+
+        # 관측이 들어오면 정지하여 기존 lock 필터가 완료되도록 대기
+        if self.lock_samples:
+            self.stop()
+            self.search_dwell_until = None
+            return
+
+        offsets = (self.SEARCH_SWEEP_ANGLE,
+                   -self.SEARCH_SWEEP_ANGLE, 0.0)
+        target = self.search_origin_yaw + offsets[self.search_leg]
+        error = math.atan2(math.sin(target - yaw), math.cos(target - yaw))
+
+        if abs(error) <= self.SEARCH_SWEEP_TOL:
+            self.stop()
+
+            if self.search_dwell_until is None:
+                self.search_dwell_until = now + self.SEARCH_SWEEP_DWELL
+                return
+
+            if now >= self.search_dwell_until:
+                self.search_leg += 1
+                self.search_dwell_until = None
+
+                if self.search_leg == len(offsets):
+                    self.search_turn_unresolved = False
+                    self.finish(False, 'Marker not found after sweep')
+            return
+
+        self.search_dwell_until = None
+        w = float(np.clip(error,
+                          -self.SEARCH_SWEEP_SPEED,
+                          self.SEARCH_SWEEP_SPEED))
+
+        if not self.safe_publish(0.0, w):
+            self.finish(False, 'Search sweep blocked')
+
+    def forward_progress(self):
+        """Signed encoder-odom displacement along initial heading; metres."""
+        base = self.tf.lookup_transform('odom', 'base_link', Time())
+        if not self.fresh(base.header.stamp, self.FORWARD_ODOM_MAX_AGE):
+            raise ValueError('Forward odometry stale')
+        p, rot = self.unpack(base)
+        axis = rot.apply([1.0, 0.0, 0.0])[:2]
+        length = np.linalg.norm(axis)
+        if not np.all(np.isfinite(p)) or not np.isfinite(length) or length < 0.2:
+            raise ValueError('Forward odometry invalid')
+        if self.motion_origin is None:
+            self.motion_origin = (p[:2].copy(), axis / length)
+        origin, direction = self.motion_origin
+        return float(np.dot(p[:2] - origin, direction))
+
     # ---------------- 메인 제어 루프 ----------------
 
     def tick(self):
 
         now = time.monotonic()
 
-        # 최초 인식 시간제한
-        if (
-            self.mode == 'search'
-            and now >= self.search_end
-        ):
-            self.finish(False, 'Marker not found')
-            return
+        # Virtual Marker는 기존 탐색 제한 유지.
+        # 실물 마커는 정면 탐색 실패 시에만 제한 탐색 허용.
+        if self.mode == 'search':
+            if self.target == 200 and now >= self.search_end:
+                self.finish(False, 'Marker not found')
+                return
+
+            if now >= self.search_end + self.SEARCH_SWEEP_TIMEOUT:
+                self.finish(False, 'Search sweep timeout')
+                return
 
         # Parking 시간제한
         if (
@@ -680,6 +790,19 @@ class ArUcoParking(Node):
 
                     return
 
+            # 실물 Forward만 실제 이동량으로 종료. 시간 상한은 그대로 2초.
+            progress = None
+            if self.motion_speed > 0.0 and self.target != 200:
+                try:
+                    progress = self.forward_progress()
+                except (TransformException, ValueError):
+                    self.finish(False, 'Forward odometry unavailable')
+                    return
+
+                if progress >= self.FORWARD_DISTANCE:
+                    self.finish(True, f'Forward distance reached: {progress:.3f}m')
+                    return
+
             if (
                 self.motion_end is not None
                 and now >= self.motion_end
@@ -689,7 +812,13 @@ class ArUcoParking(Node):
                     and now - self.motion_last <= 0.5
                 )
 
-                self.finish(ok, 'Timed motion ended')
+                if progress is not None:
+                    ok = ok and progress >= (
+                        self.FORWARD_DISTANCE - self.FORWARD_DISTANCE_TOL
+                    )
+                    self.finish(ok, f'Forward time ended: {progress:.3f}m')
+                else:
+                    self.finish(ok, 'Timed motion ended')
                 return
 
             if (
@@ -720,7 +849,9 @@ class ArUcoParking(Node):
                 'odom', 'base_link', Time()
             )
 
-            if not self.fresh(base.header.stamp):
+            age_limit = (0.5 if self.mode == 'search' and
+                         self.search_origin_yaw is not None else 1.0)
+            if not self.fresh(base.header.stamp, age_limit):
                 raise ValueError('Odometry stale')
 
             locked = self.update_lock(base)
@@ -728,6 +859,9 @@ class ArUcoParking(Node):
         except (TransformException, ValueError):
 
             if self.mode in ('search', 'park'):
+                # TF가 유효하지 않은 구간은 정지 관측시간에서 제외
+                if self.mode == 'search':
+                    self.search_dwell_until = None
                 self.stop()
 
             return
@@ -737,23 +871,35 @@ class ArUcoParking(Node):
 
         if locked is None:
 
-            self.stop()
-
             if self.mode == 'park':
                 self.finish(False, 'Marker lock expired')
+
+            elif self.target != 200 and now >= self.search_end:
+                self.search_sweep_tick(base, now)
+
+            else:
+                self.stop()
 
             return
 
         if self.mode == 'search':
 
+            swept = self.search_origin_yaw is not None
+            self.search_turn_unresolved = False
             self.mode = 'park'
             self.parking_end = now + self.PARKING_TIMEOUT
+
+            if swept:
+                self.stop()
+                return
 
         p, n = locked
         b, rot = self.unpack(base)
 
         # 마커 정면 24cm 지점
-        goal = p[:2] + self.PARKING_DISTANCE * n
+        parking_distance = (self.VIRTUAL_PARKING_DISTANCE
+                            if self.target == 200 else self.PARKING_DISTANCE)
+        goal = p[:2] + parking_distance * n
 
         rel = rot.inv().apply([
             goal[0] - b[0],

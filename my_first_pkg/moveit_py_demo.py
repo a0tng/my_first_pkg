@@ -169,12 +169,52 @@ def approach1_pose(ctx):
     plan_exec(robot, arm, '3 pose target', execute=True)
     log_joints(robot, 'approach1 pose')
 
+def physical_position_plan(robot, arm, label, x, y, z):
+    """Retry only a planning failure, never an uncertain execution."""
+    def constraints(radius, wrist):
+        c = Constraints()
+        pc = PositionConstraint()
+        pc.header.frame_id = FRAME
+        pc.link_name = EE
+        pc.constraint_region.primitives.append(
+            SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[radius]))
+        pp = Pose()
+        pp.position.x, pp.position.y, pp.position.z = x, y, z
+        pp.orientation.w = 1.0
+        pc.constraint_region.primitive_poses.append(pp)
+        pc.weight = 1.0
+        c.position_constraints.append(pc)
+        if wrist:
+            jc = JointConstraint()
+            jc.joint_name = 'joint4'
+            jc.position = math.radians(-22)
+            jc.tolerance_above = jc.tolerance_below = math.radians(12)
+            jc.weight = 1.0
+            c.joint_constraints.append(jc)
+        return c
+
+    try:
+        arm.set_start_state_to_current_state()
+        arm.set_goal_state(motion_plan_constraints=[constraints(0.008, True)])
+        return plan_exec(robot, arm, label + ' wrist constrained', attempts=2)
+    except PlanningFailed:
+        LOG.warn(f'[{label}] planning failed; retry position-only')
+        arm.set_start_state_to_current_state()
+        arm.set_goal_state(motion_plan_constraints=[constraints(0.010, False)])
+        return plan_exec(robot, arm, label + ' position fallback', attempts=3)
+
+
 def approach1_position(ctx):
     """4 위치만 목표 (반지름 5 mm 구). 손목 각은 IK가 정한다."""
     robot, arm = ctx['robot'], ctx['arm']
     target = ctx.get('target_position')
     if target is None:
             raise RuntimeError('ArUco target position not received')
+    if ctx.get('physical_target', False):
+        physical_position_plan(robot, arm, 'approach1_position',
+                               target.point.x, target.point.y, target.point.z + 0.08)
+        log_joints(robot, 'approach1_position physical')
+        return
     c = Constraints()
     pc = PositionConstraint()
     pc.header.frame_id = FRAME
@@ -221,6 +261,11 @@ def approach2_position(ctx):
     target = ctx.get('target_position')
     if target is None:
         raise RuntimeError('ArUco target position not received')
+    if ctx.get('physical_target', False):
+        physical_position_plan(robot, arm, 'approach2_position',
+                               target.point.x, target.point.y, target.point.z + 0.18)
+        log_joints(robot, 'approach2_position physical')
+        return
     c = Constraints()
     pc = PositionConstraint()
     pc.header.frame_id = FRAME

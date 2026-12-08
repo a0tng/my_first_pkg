@@ -121,6 +121,9 @@ class Core(Node):
             self, NavigateToPose, '/navigate_to_pose'
         )
 
+        # Nav2 Humble collision-checked BackUp action, separate from DWB.
+        self.backup_nav_client = ActionClient(self, BackUp, '/backup')
+
         self.motion_client = self.create_client(
             SetBool, '/parking_motion'
         )
@@ -641,8 +644,10 @@ class Core(Node):
             Int32(data=marker_id)
         )
 
-        # 탐색 3초 + Parking 15초 + 통신 여유 2초
-        if not self.parking_event.wait(timeout=20.0):
+        # 실물: 정면 3초 + 제한 탐색 최대 12초 + Parking 15초 + 여유 2초
+        # Virtual Marker는 기존 20초 유지
+        timeout = 20.0 if marker_id == 200 else 32.0
+        if not self.parking_event.wait(timeout=timeout):
 
             self.stop_parking()
             self.parking_in_progress = False
@@ -693,6 +698,61 @@ class Core(Node):
 
         return None
     
+    def nav2_backup_from_a(self):
+        # Retreat while retaining the current heading before entering the H corridor.
+        # Never retry a collision-blocked Nav2 backup with a blind velocity command.
+        client = self.backup_nav_client
+        if not client.wait_for_server(timeout_sec=3.0):
+            self.get_logger().warn('Nav2 BackUp unavailable; using existing guarded Backup')
+            return self.safe_backup()
+
+        goal = BackUp.Goal()
+        goal.target.x = -0.20
+        goal.speed = 0.05
+        goal.time_allowance.sec = 8
+        future = client.send_goal_async(goal)
+        try:
+            handle = self.wait_future(future, 5.0)
+        except TimeoutError:
+            def cancel_late(f):
+                try:
+                    h = f.result()
+                    if h and h.accepted:
+                        h.cancel_goal_async()
+                except Exception:
+                    pass
+            future.add_done_callback(cancel_late)
+            raise RuntimeError('A Nav2 BackUp acceptance unknown')
+        if not handle.accepted:
+            return False
+        result_future = handle.get_result_async()
+        try:
+            result = self.wait_future(result_future, 10.0)
+        except TimeoutError:
+            self.wait_future(handle.cancel_goal_async(), 3.0)
+            result = self.wait_future(result_future, 5.0)
+        if result.status not in (GoalStatus.STATUS_SUCCEEDED,
+                                 GoalStatus.STATUS_ABORTED,
+                                 GoalStatus.STATUS_CANCELED):
+            raise RuntimeError('A Nav2 BackUp termination unknown')
+        ok = result.status == GoalStatus.STATUS_SUCCEEDED
+        self.get_logger().info(f'A Nav2 BackUp 20cm: {ok}')
+        return ok
+
+    def navigate_c_via_corridor(self, end_pose):
+        # Static map checked: map.pgm blob 288a1592333307adb352657c5d643909090404bd.
+        # Approach the central opening facing south; leave it facing east.
+        # Keep final C marker-facing orientation unchanged.
+        route = (
+            ('H entry', [-0.135, 0.45, 0.0, 0.0, 0.0, -0.70710678, 0.70710678]),
+            ('H exit', [-0.135, -0.45, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        )
+        for name, pose in route:
+            if not self.navigate_step(pose, name):
+                self.get_logger().warn(f'{name} failed; try final C goal once')
+                break
+        return self.navigate_step(end_pose, 'C')
+
     def navigate_step(self, pose_list, name):
 
         self.get_logger().info(
@@ -856,7 +916,8 @@ class Core(Node):
         # 2. A 구역 이동
         # =====================================
 
-        if self.navigate_step(goal_pose, 'A'):
+        a_reached = self.navigate_step(goal_pose, 'A')
+        if a_reached:
 
             detector(True)
 
@@ -900,7 +961,7 @@ class Core(Node):
 
             record(
                 'Backup',
-                self.safe_backup()
+                self.nav2_backup_from_a()
             )
 
             detector(False)
@@ -914,7 +975,9 @@ class Core(Node):
         # Backup 성공 여부와 무관
         # =====================================
 
-        if self.navigate_step(end_pose, 'C'):
+        c_reached = (self.navigate_c_via_corridor(end_pose) if a_reached
+                     else self.navigate_step(end_pose, 'C'))
+        if c_reached:
 
             detector(True)
 
