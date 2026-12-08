@@ -139,6 +139,11 @@ class ArUcoParking(Node):
         self._scan_world = None
         self._scan_tree = None
         self._front_invalid = True
+        self._s1_front_invalid = True
+        self._front_invalid_reason = 'no scan'
+        self._side_mask_key = self._side_mask = None
+        self._s1_forward = False
+        self._s1_ignore_lateral = True
         self._blocked_raw = None
         self._forward_tracked_ns = -1
         self._forward_base = None
@@ -151,6 +156,7 @@ class ArUcoParking(Node):
                                  qos_profile_sensor_data)
         # These defaults are conservative candidates, NOT measured hardware limits.
         # A smaller blind-zone floor requires verified hardware, not merely this flag.
+        self.declare_parameter('forward_ignore_lateral_unknown', True)
         self.declare_parameter('forward_calibrated', False)
         self.declare_parameter('forward_sensor_min', 0.16)
         self.declare_parameter('forward_front_extent', self.FORWARD_FRONT_MIN)
@@ -158,6 +164,7 @@ class ArUcoParking(Node):
         self.declare_parameter('forward_stop_delay', 0.20)
         self.declare_parameter('forward_brake_decel', 0.30)
 
+        self.create_service(SetBool, '/scenario1/parking_forward', self.start_s1_forward)
         self.create_timer(0.1, self.tick)
 
         self.get_logger().info('Parking controller ready')
@@ -221,8 +228,23 @@ class ArUcoParking(Node):
         # +inf remains the existing LaserScan no-return convention, not proof of clearance.
         # A partial scan must not be mistaken for 360-degree coverage.
         full_scan = abs(msg.angle_increment) * (ranges.size - 1) >= 2.0 * math.pi - 0.10
-        self._front_invalid = (not full_scan or
-                               bool(np.any((self._cos > 0.0) & ~(valid | no_return))))
+        front = self._cos > 0.0
+        bad = front & ~(valid | no_return)
+        self._front_invalid = not full_scan or bool(np.any(bad))
+        # Cache ray membership on unchanged scan geometry. The front of the URDF
+        # chassis is 0.069 m from base_link; use a wider strip (0.173 + 0.03 m)
+        # and a rearward sensor offset of 0.024 m. This is a conservative nominal
+        # straight-sweep mask, NOT a measured proof of blind-zone clearance.
+        if self._side_mask_key != key:
+            self._side_mask = front & (np.abs(self._sin) * (0.069 + 0.024)
+                                       <= (0.173 + 0.03) * self._cos)
+            self._side_mask_key = key
+        too_near = np.isneginf(ranges) | (np.isfinite(ranges) & (ranges < rmin))
+        self._s1_front_invalid = (not full_scan or bool(np.any(bad & (too_near | self._side_mask))))
+        self._front_invalid_reason = ('incomplete scan' if not full_scan else
+            'under-range return' if np.any(bad & too_near) else
+            'unknown swept-front ray' if np.any(bad & self._side_mask) else
+            'unknown lateral front ray' if np.any(bad) else 'valid')
         self.scan = (ranges[valid] * self._cos[valid] - 0.024,
                      ranges[valid] * self._sin[valid])
         self.scan_min = rmin
@@ -337,8 +359,8 @@ class ArUcoParking(Node):
             self.get_logger().warn(reason, throttle_duration_sec=1.0)
             return False
 
-        if self._front_invalid:
-            return blocked('Forward: invalid frontal LiDAR rays')
+        if self.forward_scan_invalid():
+            return blocked('Forward: invalid frontal LiDAR rays: ' + self._front_invalid_reason)
         odom = self._forward_odom
         now_ns = self.get_clock().now().nanoseconds
         if (odom is None or not 0 <= now_ns - odom[0] <= 500_000_000
@@ -565,6 +587,22 @@ class ArUcoParking(Node):
 
     # ---------------- 단순 전진 / 후진 ----------------
 
+    def start_s1_forward(self, request, response):
+        # Dedicated service keeps scenario 2 and manual Forward on their old path.
+        if not request.data:
+            response.success = False
+            response.message = 'Scenario 1 service accepts Forward only'
+            return response
+        response = self.start_motion(request, response)
+        if response.success:
+            self._s1_forward = True
+            self._s1_ignore_lateral = bool(self.get_parameter('forward_ignore_lateral_unknown').value)
+        return response
+
+    def forward_scan_invalid(self):
+        return (self._s1_front_invalid if self._s1_forward and self._s1_ignore_lateral
+                else self._front_invalid)
+
     def start_motion(self, request, response):
 
         if self.mode != 'idle':
@@ -604,6 +642,7 @@ class ArUcoParking(Node):
         self.motion_origin = None
         self.motion_requested_at = time.monotonic()
         self._motion_request_ns = self.get_clock().now().nanoseconds
+        self._s1_forward = False
         self.mode = 'motion'
 
         response.success = True
@@ -930,6 +969,8 @@ class ArUcoParking(Node):
                     ready = (scan_ns > max(self._motion_request_ns, self.blocked_scan_ns)
                              and time.monotonic() - self.scan_received <= 0.7
                              and self.fresh(self.scan_stamp))
+                    if ready and self._s1_forward and self.forward_scan_invalid():
+                        ready = False  # transient invalid first scan: wait at rest, bounded
                     if ready:
                         try:
                             self.scan_world()
@@ -938,7 +979,7 @@ class ArUcoParking(Node):
                 if not ready:
                     self.stop()
                     if now - self.motion_requested_at > 0.7:
-                        self.finish(False, 'Fresh LiDAR/scan-time TF unavailable')
+                        self.finish(False, 'Fresh valid LiDAR/scan-time TF unavailable: ' + self._front_invalid_reason)
                     return
 
             # Real and virtual Forward use measured displacement, max 2 s.

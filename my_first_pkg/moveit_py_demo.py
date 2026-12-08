@@ -1,4 +1,5 @@
 import argparse
+import json
 import copy
 import math
 import os
@@ -48,10 +49,19 @@ def fmt(q):
 def log_joints(robot, label):
     LOG.info(f'  [{label}] 현재 arm = {fmt(current(robot))}, gripper = {fmt(current(robot, "gripper"))}')
 
+_S1_PROGRESS = None  # active only inside scenario1_control
+
+def definitely_outside_reach(x, y, z):
+    if not all(math.isfinite(v) for v in (x, y, z)):
+        return True
+    shoulder = (-0.080, 0.0, 0.1775)
+    maximum = math.hypot(0.024, 0.128) + 0.124 + 0.126 + 0.010 + 0.005
+    return math.dist((x, y, z), shoulder) > maximum
+
 class PlanningFailed(RuntimeError):
     pass
 
-def plan_exec(robot, comp, label, execute=True, attempts=1):
+def _legacy_plan_exec(robot, comp, label, execute=True, attempts=1):
     """계획 → (선택) 실행. 성공하면 계획 결과, 실패하면 None."""
     t0 = time.time()
     res = None
@@ -67,6 +77,45 @@ def plan_exec(robot, comp, label, execute=True, attempts=1):
              f'exec={ex if execute else "(계획만)"}')
     if not ok:
         raise PlanningFailed(f'[{label}] 계획 실패')
+    if execute and ex != 'SUCCEEDED':
+        raise RuntimeError(f'[{label}] 실행 실패: {ex}')
+    return res
+
+def plan_exec(robot, comp, label, execute=True, attempts=1):
+    """Original plan/execution policy; report bounded phases for scenario 1 only."""
+    if _S1_PROGRESS is None:
+        return _legacy_plan_exec(robot, comp, label, execute, attempts)
+    t0 = time.monotonic()
+    res = None
+    for k in range(attempts):
+        if _S1_PROGRESS is not None:
+            _S1_PROGRESS('planning', f'{label} {k+1}/{attempts}', 8.0)
+        res = comp.plan()
+        if res:
+            break
+    ok = bool(res)
+    t_plan = time.monotonic() - t0
+    if not ok:
+        raise PlanningFailed(f'[{label}] 계획 실패')
+    pts = res.trajectory.get_robot_trajectory_msg().joint_trajectory.points
+    n = len(pts)
+    ex = None
+    if execute:
+        if _S1_PROGRESS is not None:
+            # MoveIt configured execution scaling 1.2 and goal margin .5 s.
+            if pts:
+                stamp = pts[-1].time_from_start
+                duration = stamp.sec + stamp.nanosec * 1e-9
+                if not math.isfinite(duration) or duration < 0.0:
+                    raise PlanningFailed('Invalid trajectory duration; not executed')
+                budget = max(8.0, 1.2 * duration + 0.5 + 5.0)
+            else:
+                budget = 20.0  # e.g. non-joint-trajectory representation; still bounded
+            if budget > 90.0:
+                raise PlanningFailed('Trajectory exceeds scenario-1 execution budget; not executed')
+            _S1_PROGRESS('executing', label, budget)
+        ex = robot.execute(comp.planning_group_name, res.trajectory, blocking=True).status
+    LOG.info(f'[{label}] plan=OK (try {k+1}/{attempts}, plan {t_plan:.2f}s, {n} pts) exec={ex if execute else "(계획만)"}')
     if execute and ex != 'SUCCEEDED':
         raise RuntimeError(f'[{label}] 실행 실패: {ex}')
     return res
@@ -360,6 +409,8 @@ class ManipulatorControl(Node):
             '/is_manipulator_completed',
             10
         )
+        self.s1_pub = self.create_publisher(String, '/scenario1/manipulator_progress', 10)
+        self.s1_sub = self.create_subscription(String, '/scenario1/manipulator_command', self.scenario1_control, 10)
         self.get_logger().info('Manipulator ready.')
 
         self.marker_position = None
@@ -507,6 +558,71 @@ class ManipulatorControl(Node):
             # 다음 차체 이동을 허용하지 않는다.
 
     
+    def scenario1_control(self, msg):
+        """Dedicated correlated command, leaving the old Bool interface intact."""
+        global _S1_PROGRESS
+        try:
+            request = json.loads(msg.data)
+            rid = request['id']
+            if not isinstance(rid, str) or len(rid) != 32:
+                return
+        except (TypeError, ValueError, KeyError):
+            return
+        seq = 0
+        def report(phase, label, budget=0.0):
+            nonlocal seq
+            seq += 1
+            self.s1_pub.publish(String(data=json.dumps(dict(
+                id=rid, seq=seq, phase=phase, label=label, budget=budget))))
+        # Single-threaded callback execution is the existing server contract.
+        # Never run an expired command that was queued behind another motion.
+        try:
+            now_ns = self.get_clock().now().nanoseconds
+            age = now_ns - int(request['issued_ns'])
+            if not 0 <= age <= 5_000_000_000:
+                raise ValueError('Expired or future-dated request')
+            op = request['op']
+            if op not in ('pick_physical', 'place_physical'):
+                raise ValueError('Invalid operation')
+            x, y, z = (float(v) for v in request['xyz'])
+            if not all(math.isfinite(v) for v in (x,y,z)):
+                raise ValueError('Invalid coordinate')
+            target = PointStamped()
+            target.header.frame_id = FRAME
+            target.header.stamp = self.get_clock().now().to_msg()
+            target.point.x, target.point.y, target.point.z = x, y, z
+        except (TypeError, ValueError, KeyError, OverflowError) as exc:
+            report('fatal', str(exc))
+            return
+        self.ctx['target_position'] = target
+        self.ctx['physical_target'] = True
+        self.ctx['direct_virtual_target'] = False
+        self.ctx['object_name'] = request.get('object', 'object1')
+        _S1_PROGRESS = report
+        report('accepted', op, 8.0)
+        try:
+            z_goal = z + (0.08 if op == 'pick_physical' else 0.18)
+            if definitely_outside_reach(x, y, z_goal):
+                raise PlanningFailed('Target outside conservative URDF reach bound')
+            steps = ('1','2','3','4','5') if op == 'pick_physical' else ('6','7','8')
+            for step in steps:
+                report('step', step, 8.0)
+                STEPS[step](self.ctx)
+            report('done', op)
+        except PlanningFailed as exc:
+            self.get_logger().warn(str(exc))
+            try:
+                report('recovery', 'home', 8.0)
+                home(self.ctx)
+            except Exception as recovery_error:
+                report('fatal', f'Home recovery failed: {recovery_error}')
+                return
+            report('safe_failed', str(exc))
+        except Exception as exc:
+            report('fatal', str(exc))  # do not authorize new base motion
+        finally:
+            _S1_PROGRESS = None
+
     def marker_callback(self, msg):
 
         try:

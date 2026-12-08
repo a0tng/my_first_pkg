@@ -9,6 +9,8 @@
 import threading
 import time
 import json
+import queue
+import uuid
 import math
 from rcl_interfaces.srv import GetParameters
 
@@ -82,6 +84,9 @@ class Core(Node):
             10
         )
 
+        self.s1_progress_queue = queue.Queue(maxsize=64)
+        self.s1_command_pub = self.create_publisher(String, '/scenario1/manipulator_command', 10)
+        self.s1_progress_sub = self.create_subscription(String, '/scenario1/manipulator_progress', self.s1_arm_progress, 10)
         self.virtual_status = {}
         self.virtual_select_pub = self.create_publisher(
             Int32,
@@ -130,6 +135,7 @@ class Core(Node):
             SetBool, '/parking_motion'
         )
 
+        self.s1_motion_client = self.create_client(SetBool, '/scenario1/parking_forward')
         self.stop_client = self.create_client(
             Trigger, '/parking_stop'
         )
@@ -518,9 +524,10 @@ class Core(Node):
         if not response.success:
             raise RuntimeError('Parking stop failed')
 
-    def timed_motion(self, forward):
+    def timed_motion(self, forward, scenario1=False):
 
-        if not self.motion_client.wait_for_service(
+        client = self.s1_motion_client if scenario1 and forward else self.motion_client
+        if not client.wait_for_service(
             timeout_sec=3.0
         ):
             raise RuntimeError('Motion controller unavailable')
@@ -537,7 +544,7 @@ class Core(Node):
 
         try:
             response = self.wait_future(
-                self.motion_client.call_async(req),
+                client.call_async(req),
                 3.0
             )
 
@@ -600,11 +607,11 @@ class Core(Node):
             time.sleep(0.10)
         return False
 
-    def safe_forward(self):
+    def safe_forward(self, scenario1=False):
 
         before = self.get_base_xy()
 
-        ok = self.timed_motion(True)
+        ok = self.timed_motion(True, scenario1=scenario1)
         if not self.wait_forward_stationary():
             self.stop_parking()
             raise RuntimeError('Forward termination not physically confirmed; arm inhibited')
@@ -782,8 +789,6 @@ class Core(Node):
         return ok
 
     def navigate_c_via_corridor(self, end_pose):
-        # Same static map coordinates. Intermediate quaternions are valid placeholders;
-        # no intermediate goal-checker orientation alignment is requested.
         from ament_index_python.packages import get_package_share_directory
         from pathlib import Path
         client = self.nav_through_client
@@ -791,17 +796,42 @@ class Core(Node):
         if not bt.is_file() or not client.wait_for_server(timeout_sec=3.0):
             self.get_logger().warn('H corridor action/BT unavailable; try final C once')
             return self.navigate_step(end_pose, 'C')
+        waypoints = ((-0.135, 0.45), (-0.135, -0.45))
         goal = NavigateThroughPoses.Goal()
         goal.poses = [self.list_to_pose_stamped(p) for p in (
             [-0.135, 0.45, 0.0, 0.0, 0.0, 0.0, 1.0],
-            [-0.135, -0.45, 0.0, 0.0, 0.0, 0.0, 1.0],
-            end_pose)]
+            [-0.135, -0.45, 0.0, 0.0, 0.0, 0.0, 1.0], end_pose)]
         goal.behavior_tree = str(bt)
-        ok = self.navigate_action(client, goal, 'H corridor -> C')
+        # Native action feedback, no separate TF lookup or polling loop.
+        stats = {'last': -1.0, 'remaining': None, 'dist': [math.inf, math.inf]}
+        def feedback(msg):
+            now = time.monotonic()
+            f = msg.feedback
+            remaining = int(f.number_of_poses_remaining)
+            if remaining in (1,2,3) and remaining != stats['remaining']:
+                stats['remaining'] = remaining
+                self.get_logger().info(f'H corridor BT: {remaining} goals remaining')
+            if now - stats['last'] < 0.20:
+                return
+            stats['last'] = now
+            p = f.current_pose
+            if p.header.frame_id.lstrip('/') != 'map':
+                return
+            x, y = p.pose.position.x, p.pose.position.y
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return
+            for i, (wx,wy) in enumerate(waypoints):
+                d = math.hypot(x-wx, y-wy)
+                if d <= 0.12 and stats['dist'][i] > 0.12:
+                    self.get_logger().info(f'H waypoint {i+1}: observed within 12cm')
+                stats['dist'][i] = min(d, stats['dist'][i])
+        ok = self.navigate_action(client, goal, 'H corridor -> C', feedback_callback=feedback)
+        self.get_logger().info(f'H corridor closest feedback distances: {stats["dist"]}; remaining={stats["remaining"]}')
         if not ok:
-            # A terminal failure only. No new command after unknown acceptance/end.
             self.get_logger().warn('H corridor failed; try final C once')
             return self.navigate_step(end_pose, 'C')
+        if any(d > 0.12 for d in stats['dist']) or stats['remaining'] != 1:
+            self.get_logger().warn('C action succeeded but waypoint feedback evidence incomplete; no repeat navigation')
         return True
 
     def navigate_step(self, pose_list, name):
@@ -815,8 +845,9 @@ class Core(Node):
 
         return self.navigate_action(self.nav_client, goal, name)
 
-    def navigate_action(self, client, goal, name):
-        future = client.send_goal_async(goal)
+    def navigate_action(self, client, goal, name, feedback_callback=None):
+        future = (client.send_goal_async(goal, feedback_callback=feedback_callback)
+                  if feedback_callback is not None else client.send_goal_async(goal))
 
         try:
             handle = self.wait_future(future, 5.0)
@@ -910,188 +941,133 @@ class Core(Node):
 
         return self.manipulator_result
     
+    def s1_arm_progress(self, msg):
+        try:
+            data = json.loads(msg.data)
+            if isinstance(data, dict):
+                # Queue is thread-safe: ROS callbacks and scenario worker are separate.
+                # A small queue bounds memory, and dropping a message can only fail closed.
+                try:
+                    self.s1_progress_queue.put_nowait(data)
+                except queue.Full:
+                    pass
+        except (ValueError, TypeError):
+            pass
+
+    def manipulate_s1(self, command, object_name, marker_id):
+        point = self.get_locked_object(marker_id)
+        if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
+            self.get_logger().warn(f'{command}: fresh object coordinate unavailable')
+            return False
+        # No automatic resend: duplicate arm execution would be unsafe.
+        if self.s1_command_pub.get_subscription_count() < 1:
+            raise RuntimeError('Scenario 1 manipulator server unavailable')
+        while True:
+            try:
+                self.s1_progress_queue.get_nowait()
+            except queue.Empty:
+                break
+        rid = uuid.uuid4().hex
+        now = time.monotonic()
+        hard_end = now + 180.0
+        deadline = now + 6.0
+        last_seq = 0
+        self.s1_command_pub.publish(String(data=json.dumps(dict(
+            id=rid, op=command, object=object_name,
+            xyz=[point.x,point.y,point.z], issued_ns=self.get_clock().now().nanoseconds))))
+        while rclpy.ok():
+            remaining = min(deadline, hard_end) - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                data = self.s1_progress_queue.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
+                continue
+            if time.monotonic() > min(deadline, hard_end):
+                break
+            seq = data.get('seq')
+            if data.get('id') != rid or type(seq) is not int or seq <= last_seq:
+                continue
+            last_seq = seq
+            phase, label = data.get('phase'), data.get('label', '')
+            self.get_logger().info(f'[S1 arm] {phase}: {label}')
+            if phase == 'done':
+                return True
+            if phase == 'safe_failed':
+                return False
+            if phase == 'fatal':
+                raise RuntimeError(f'Scenario 1 arm execution unsafe/unknown: {label}')
+            if phase not in ('accepted','planning','executing','step','recovery'):
+                continue
+            budget = data.get('budget')
+            if not isinstance(budget,(int,float)) or not math.isfinite(budget) or not 0.0 < budget <= 90.0:
+                raise RuntimeError('Invalid arm phase budget; base inhibited')
+            deadline = min(time.monotonic() + budget, hard_end)
+        # Existing outer exception latch blocks duplicate scenarios and base movement.
+        raise RuntimeError('Scenario 1 arm progress/termination unknown; base inhibited')
+
+    def s1_approach(self, area, marker, command, object_name, record):
+        record(f'{area} Parking', self.park(marker))
+        point = self.get_locked_object(marker)
+        if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
+            self.stop_parking()
+            if not self.wait_forward_stationary():
+                raise RuntimeError(f'{area}: base termination unknown')
+            record(f'{area} Forward/arm: no valid target', False)
+            return
+        # Partial safe travel is allowed; no second blind attempt.
+        record(f'{area} Forward', self.safe_forward(scenario1=True))
+        record(f'{area} {command}', self.manipulate_s1(command, object_name, marker))
+
     def run_scenario1(self):
-
         self.scenario_running = True
-
         failures = []
-
         prefix = 'scenario.room1.'
-
-        target_marker_id = self.get_parameter(
-            prefix + 'target_marker_id'
-        ).value
-
-        goal_marker_id = self.get_parameter(
-            prefix + 'goal_marker_id'
-        ).value
-
-        object_name = self.get_parameter(
-            prefix + 'object_name'
-        ).value
-
-        goal_pose = self.get_parameter(
-            prefix + 'goal_pose'
-        ).value
-
-        end_pose = self.get_parameter(
-            prefix + 'end_pose'
-        ).value
-
-        def record(name, success):
-
-            if not success:
-
+        marker, goal_marker, object_name, a_pose, c_pose = [
+            self.get_parameter(prefix + name).value for name in
+            ('target_marker_id','goal_marker_id','object_name','goal_pose','end_pose')]
+        def record(name, ok):
+            if not ok:
                 failures.append(name)
-
-                self.get_logger().warn(
-                    f'{name} failed. Continue.'
-                )
-
+                self.get_logger().warn(f'{name} failed. Continue.')
+            return ok
         def detector(enabled):
-
             try:
                 self.set_detector('aruco', enabled)
-
-            except Exception as e:
-                failures.append('ArUco detector')
-                self.get_logger().warn(str(e))
-
-        # =====================================
-        # 1. 초기 위치 설정
-        # =====================================
-
+            except Exception as exc:
+                record('ArUco detector', False)
+                self.get_logger().warn(str(exc))
         if not self.set_initial_pose():
-
             self.scenario_running = False
             return
-
-        # =====================================
-        # 2. A 구역 이동
-        # =====================================
-
-        a_reached = self.navigate_step(goal_pose, 'A')
+        # Check the new arm interface before leaving the initial position.
+        deadline = time.monotonic() + 5.0
+        while rclpy.ok() and self.s1_command_pub.get_subscription_count() < 1:
+            if time.monotonic() >= deadline:
+                self.get_logger().error('Scenario 1 arm server not ready; no navigation started')
+                self.scenario_running = False
+                return
+            time.sleep(0.1)
+        if not rclpy.ok():
+            return
+        a_reached = record('Navigation A', self.navigate_step(a_pose, 'A'))
         if a_reached:
-
             detector(True)
-
-            # =================================
-            # 3. Parking
-            # =================================
-
-            record(
-                'A Parking',
-                self.park(target_marker_id)
-            )
-
-            # =================================
-            # 4. Forward
-            # Parking 성공 여부와 무관
-            # =================================
-
-            record(
-                'Forward',
-                self.safe_forward()
-            )
-
-            # =================================
-            # 5. Pick
-            # Forward 성공 여부와 무관
-            # =================================
-
-            record(
-                'Pick',
-                self.manipulate_step(
-                    'pick_physical',
-                    object_name,
-                    target_marker_id
-                )
-            )
-
-            # =================================
-            # 6. Backup
-            # Pick 성공 여부와 무관
-            # =================================
-
-            record(
-                'Backup',
-                self.nav2_backup_from_a()
-            )
-
+            self.s1_approach('A', marker, 'pick_physical', object_name, record)
+            # A known planning failure permits backup; unknown execution raises earlier.
             detector(False)
-
-        else:
-
-            failures.append('Navigation A')
-
-        # =====================================
-        # 7. C 구역 이동
-        # Backup 성공 여부와 무관
-        # =====================================
-
-        c_reached = (self.navigate_c_via_corridor(end_pose) if a_reached
-                     else self.navigate_step(end_pose, 'C'))
+            record('Backup', self.nav2_backup_from_a())
+        c_reached = record('Navigation C', self.navigate_c_via_corridor(c_pose) if a_reached
+                           else self.navigate_step(c_pose, 'C'))
         if c_reached:
-
             detector(True)
-
-            # =================================
-            # 8. Place Parking
-            # =================================
-
-            record(
-                'C Parking',
-                self.park(goal_marker_id)
-            )
-
-            # =================================
-            # 9. Place 이전 Forward
-            # =================================
-
-            record(
-                'Place Forward',
-                self.safe_forward()
-            )
-
-            # =================================
-            # 10. Place
-            # =================================
-
-            record(
-                'Place',
-                self.manipulate_step(
-                    'place_physical',
-                    object_name,
-                    goal_marker_id
-                )
-            )
-
+            self.s1_approach('C', goal_marker, 'place_physical', object_name, record)
             detector(False)
-
-        else:
-
-            failures.append('Navigation C')
-
-        # =====================================
-        # 11. 종료
-        # =====================================
-
-        self.target_marker_pub.publish(
-            Int32(data=-1)
-        )
-
+        self.target_marker_pub.publish(Int32(data=-1))
         if failures:
-
-            self.get_logger().warn(
-                f'Scenario finished with failures: {failures}'
-            )
-
+            self.get_logger().warn(f'Scenario finished with failures: {failures}')
         else:
-
-            self.get_logger().info(
-                'Scenario completed successfully.'
-            )
-
+            self.get_logger().info('Scenario completed successfully.')
         self.scenario_running = False
     
     def run_scenario2(self):
