@@ -32,6 +32,7 @@ class VirtualMarker(Node):
             'offset_calibrated': False,
             'plane_offset': 0.0,
             'max_age': 1.0,
+            'lock_timeout': 20.0,
             'max_sync_error': 0.12,
             'sector_deg': 20.0,
             'max_range': 3.0,
@@ -269,6 +270,11 @@ class VirtualMarker(Node):
             return
 
         P, n, acquired_ns = self.locked_target
+        # Republished TF timestamps must not extend the lifetime of an old detection.
+        acquisition_age = (self.get_clock().now().nanoseconds - acquired_ns) * 1e-9
+        if not 0.0 <= acquisition_age <= self.p('lock_timeout'):
+            self.status(False, 'Virtual Marker acquisition expired')
+            return
 
         try:
             trans = self.tf.lookup_transform(

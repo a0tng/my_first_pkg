@@ -10,6 +10,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch.substitutions import PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
@@ -29,10 +30,14 @@ def generate_launch_description():
 
     scenario2_arg = DeclareLaunchArgument(
         'enable_scenario2',
-        default_value='true',
+        default_value='false',
     )
 
-    enable_scenario2 = LaunchConfiguration('enable_scenario2')  
+    enable_scenario2 = LaunchConfiguration('enable_scenario2')
+    virtual_calibrated_arg = DeclareLaunchArgument(
+        'virtual_offset_calibrated', default_value='false')
+    virtual_plane_arg = DeclareLaunchArgument(
+        'virtual_plane_offset', default_value='0.0')
 
     scenario_yaml = PathJoinSubstitution([
         FindPackageShare('my_first_pkg'),
@@ -141,8 +146,8 @@ def generate_launch_description():
             'camera_frame': 'camera_rgb_frame',
             'marker_id': 200,
             'test_mode': False,
-            'offset_calibrated': True,
-            'plane_offset': 0.0,
+            'offset_calibrated': ParameterValue(LaunchConfiguration('virtual_offset_calibrated'), value_type=bool),
+            'plane_offset': ParameterValue(LaunchConfiguration('virtual_plane_offset'), value_type=float),
             'use_sim_time': False,
         }],
         condition=IfCondition(enable_scenario2),
@@ -160,13 +165,15 @@ def generate_launch_description():
         marker_size_arg,
         ai_python_arg,
         scenario2_arg,
+        virtual_calibrated_arg,
+        virtual_plane_arg,
         launch_initial_pose,
         launch_aruco,
         launch_nav2,
         launch_manipulator,
         launch_llm,
-        #launch_yolo_sam,
-        #launch_virtual_marker,
+        launch_yolo_sam,
+        launch_virtual_marker,
         core_node,
         launch_rqt,
     ])

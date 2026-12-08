@@ -34,7 +34,7 @@ class ArUcoParking(Node):
     SEARCH_SWEEP_TIMEOUT = 12.0
     PARKING_TIMEOUT = 15.0
     PARKING_DISTANCE = 0.20
-    VIRTUAL_PARKING_DISTANCE = 0.24
+    VIRTUAL_PARKING_DISTANCE = 0.20
     LOCK_TIMEOUT = 20.0
     
     OBJECT_OFFSET = 0.08
@@ -45,9 +45,9 @@ class ArUcoParking(Node):
     LINEAR_SPEED = 0.10
     ANGULAR_SPEED = 0.5
 
-    FORWARD_SPEED = 0.03
+    FORWARD_SPEED = 0.08  # maximum; slow near the 5 cm target
     FORWARD_TIME = 2.0
-    FORWARD_DISTANCE = 0.06
+    FORWARD_DISTANCE = 0.05
     FORWARD_DISTANCE_TOL = 0.005
     FORWARD_ODOM_MAX_AGE = 0.5
 
@@ -740,13 +740,8 @@ class ArUcoParking(Node):
 
         now = time.monotonic()
 
-        # Virtual Marker는 기존 탐색 제한 유지.
-        # 실물 마커는 정면 탐색 실패 시에만 제한 탐색 허용.
+        # Real and virtual markers share a single bounded search.
         if self.mode == 'search':
-            if self.target == 200 and now >= self.search_end:
-                self.finish(False, 'Marker not found')
-                return
-
             if now >= self.search_end + self.SEARCH_SWEEP_TIMEOUT:
                 self.finish(False, 'Search sweep timeout')
                 return
@@ -790,9 +785,9 @@ class ArUcoParking(Node):
 
                     return
 
-            # 실물 Forward만 실제 이동량으로 종료. 시간 상한은 그대로 2초.
+            # Real and virtual Forward use measured displacement, max 2 s.
             progress = None
-            if self.motion_speed > 0.0 and self.target != 200:
+            if self.motion_speed > 0.0:
                 try:
                     progress = self.forward_progress()
                 except (TransformException, ValueError):
@@ -828,9 +823,12 @@ class ArUcoParking(Node):
                 self.finish(False, 'Command interrupted')
                 return
 
-            if not self.safe_publish(
-                self.motion_speed, 0.0
-            ):
+            # Taper speed near the distance target, preserving all collision gates.
+            speed = self.motion_speed
+            if progress is not None:
+                remaining = max(0.0, self.FORWARD_DISTANCE - progress)
+                speed = min(speed, max(0.03, 2.0 * remaining))
+            if not self.safe_publish(speed, 0.0):
                 self.finish(False, 'Motion blocked')
                 return
 
@@ -874,7 +872,7 @@ class ArUcoParking(Node):
             if self.mode == 'park':
                 self.finish(False, 'Marker lock expired')
 
-            elif self.target != 200 and now >= self.search_end:
+            elif now >= self.search_end:
                 self.search_sweep_tick(base, now)
 
             else:

@@ -211,8 +211,9 @@ def approach1_position(ctx):
     if target is None:
             raise RuntimeError('ArUco target position not received')
     if ctx.get('physical_target', False):
+        z_offset = 0.0 if ctx.get('direct_virtual_target', False) else 0.08
         physical_position_plan(robot, arm, 'approach1_position',
-                               target.point.x, target.point.y, target.point.z + 0.08)
+                               target.point.x, target.point.y, target.point.z + z_offset)
         log_joints(robot, 'approach1_position physical')
         return
     c = Constraints()
@@ -379,9 +380,11 @@ class ManipulatorControl(Node):
         command = parts[0]
 
         self.ctx['physical_target'] = False
+        self.ctx['direct_virtual_target'] = False
 
         if command in (
             'pick_virtual',
+            'pick_virtual_direct',
             'pick_physical',
             'place_physical'
         ):
@@ -417,6 +420,7 @@ class ManipulatorControl(Node):
                 self.ctx['physical_target'] = (
                     command != 'pick_virtual'
                 )
+                self.ctx['direct_virtual_target'] = (command == 'pick_virtual_direct')
 
                 if command == 'place_physical':
                     command = 'place_target'

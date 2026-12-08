@@ -580,7 +580,7 @@ class Core(Node):
             self.get_logger().info(
                 f'Forward displacement: '
                 f'{distance * 100:.1f} cm '
-                f'(nominal: 6.0 cm)'
+                f'(nominal: 5.0 cm)'
             )
 
         else:
@@ -645,8 +645,8 @@ class Core(Node):
         )
 
         # 실물: 정면 3초 + 제한 탐색 최대 12초 + Parking 15초 + 여유 2초
-        # Virtual Marker는 기존 20초 유지
-        timeout = 20.0 if marker_id == 200 else 32.0
+        # Virtual Marker also uses the bounded search.
+        timeout = 32.0
         if not self.parking_event.wait(timeout=timeout):
 
             self.stop_parking()
@@ -674,7 +674,8 @@ class Core(Node):
 
                 tf = self.tf_buffer.lookup_transform(
                     'base_footprint',
-                    f'locked_object_{marker_id}',
+                    (f'locked_ar_marker_{marker_id}' if marker_id == 200
+                     else f'locked_object_{marker_id}'),
                     Time()
                 )
 
@@ -698,7 +699,7 @@ class Core(Node):
 
         return None
     
-    def nav2_backup_from_a(self):
+    def nav2_backup_from_a(self, area='A'):
         # Retreat while retaining the current heading before entering the H corridor.
         # Never retry a collision-blocked Nav2 backup with a blind velocity command.
         client = self.backup_nav_client
@@ -722,7 +723,7 @@ class Core(Node):
                 except Exception:
                     pass
             future.add_done_callback(cancel_late)
-            raise RuntimeError('A Nav2 BackUp acceptance unknown')
+            raise RuntimeError(f'{area} Nav2 BackUp acceptance unknown')
         if not handle.accepted:
             return False
         result_future = handle.get_result_async()
@@ -734,9 +735,9 @@ class Core(Node):
         if result.status not in (GoalStatus.STATUS_SUCCEEDED,
                                  GoalStatus.STATUS_ABORTED,
                                  GoalStatus.STATUS_CANCELED):
-            raise RuntimeError('A Nav2 BackUp termination unknown')
+            raise RuntimeError(f'{area} Nav2 BackUp termination unknown')
         ok = result.status == GoalStatus.STATUS_SUCCEEDED
-        self.get_logger().info(f'A Nav2 BackUp 20cm: {ok}')
+        self.get_logger().info(f'{area} Nav2 BackUp 20cm: {ok}')
         return ok
 
     def navigate_c_via_corridor(self, end_pose):
@@ -1041,281 +1042,106 @@ class Core(Node):
         self.scenario_running = False
     
     def run_scenario2(self):
-
+        """B (YOLO/SAM2 + Virtual Marker) -> C (real ArUco)."""
         self.scenario_running = True
-        motion_started = False
-        completed = False
+        failures = []
 
-        def wait_future(future, timeout):
-            deadline = time.monotonic() + timeout
+        def record(name, ok):
+            if not ok:
+                failures.append(name)
+                self.get_logger().warn(f'{name} failed. Continue.')
+            return ok
 
-            while not future.done():
-                if not rclpy.ok() or time.monotonic() >= deadline:
-                    raise RuntimeError('Response timeout')
-                time.sleep(0.1)
+        prefix = 'scenario.room2.'
+        marker = self.get_parameter(prefix + 'target_marker_id').value
+        object_name = self.get_parameter(prefix + 'object_name').value
+        goal_marker = self.get_parameter(prefix + 'goal_marker_id').value
+        b_pose = self.get_parameter(prefix + 'goal_pose').value
+        c_pose = self.get_parameter(prefix + 'end_pose').value
 
-            return future.result()
+        # Keep the original calibration and YOLO readiness gates.
+        if marker != 200:
+            raise RuntimeError('Scenario 2 requires Virtual Marker 200')
+        if not self.virtual_param_client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError('Virtual Marker unavailable; check enable_scenario2')
+        req = GetParameters.Request()
+        req.names = ['test_mode', 'offset_calibrated', 'marker_id']
+        response = self.wait_future(self.virtual_param_client.call_async(req), 5.0)
+        if len(response.values) != 3:
+            raise RuntimeError('Virtual Marker parameter response invalid')
+        if (response.values[0].bool_value or
+                not response.values[1].bool_value or
+                response.values[2].integer_value != marker):
+            raise RuntimeError('Virtual Marker calibration or marker ID invalid')
 
-        def navigate(pose_list, name):
+        if not self.yolo_param_client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError('YOLO unavailable')
+        req = SetParameters.Request()
+        req.parameters = [Parameter('target_class', value=self.target_class).to_parameter_msg()]
+        response = self.wait_future(self.yolo_param_client.call_async(req), 5.0)
+        if len(response.results) != 1 or not response.results[0].successful:
+            raise RuntimeError('Target class setting failed')
 
-            self.get_logger().info(
-                f'Sending navigation goal to {name}.')
-
-            goal = NavigateToPose.Goal()
-            goal.pose = self.list_to_pose_stamped(pose_list)
-
-            handle = wait_future(
-                nav_client.send_goal_async(goal), 10.0)
-
-            if not handle.accepted:
-                raise RuntimeError(f'Navigation to {name} rejected')
-
-            try:
-                result = wait_future(
-                    handle.get_result_async(), 120.0)
-            except RuntimeError:
-                handle.cancel_goal_async()
-                raise
-
-            if result.status != 4:
-                raise RuntimeError(f'Navigation to {name} failed')
-
-            self.get_logger().info(
-                f'Navigation to {name} completed.')
-
-        def parking(marker_id):
-
-            self.parking_event.clear()
-            self.parking_in_progress = True
-
-            self.target_marker_pub.publish(
-                Int32(data=marker_id))
-
-            if (not self.parking_event.wait(timeout=20.0) or not self.parking_result):
-                raise RuntimeError(
-                    f'Parking {marker_id} timeout')
-            self.parking_in_progress = False
-
-        def manipulate(command):
-
-            self.manipulator_event.clear()
-
-            self.manipulator_pub.publish(
-                String(data=f'{command}:{object_name}'))
-
-            if (not self.manipulator_event.wait(timeout=60.0) or not self.manipulator_result):
-                raise RuntimeError(f'{command} timeout')
+        if not self.set_initial_pose():
+            self.get_logger().warn('Scenario 2 initial pose failed')
+            self.scenario_running = False
+            return
 
         try:
+            if record('Navigation B', self.navigate_step(b_pose, 'B')):
+                self.virtual_status = {}
+                selection_since = self.get_clock().now().nanoseconds
+                self.virtual_select_pub.publish(Int32(data=marker))
+                self.set_detector('yolo', True)
 
-            # 1. YAML Parameter
-            prefix = 'scenario.room2.'
+                # Common parking: 3 s stationary, then at most one +/-15 deg sweep.
+                record('B Parking', self.park(marker))
 
-            target_marker_id = self.get_parameter(
-                prefix + 'target_marker_id').value
+                def fresh_virtual():
+                    since = self.get_clock().now().nanoseconds
+                    return self.wait_virtual_marker(marker, since, timeout=2.0,
+                                                    acquired_since=selection_since)
 
-            object_name = self.get_parameter(
-                prefix + 'object_name').value
+                # Normal parking failure is not fatal if a valid target exists.
+                if fresh_virtual() is not None and self.get_locked_object(marker) is not None:
+                    record('B Forward', self.safe_forward())
+                    # Use the parking node's fresh odom-transformed target, not
+                    # the legacy grasp_ref with pre-subtracted MoveIt offsets.
+                    if fresh_virtual() is not None:
+                        record('B Pick', self.manipulate_step('pick_virtual_direct', object_name, marker))
+                    else:
+                        record('B Pick: target expired', False)
+                else:
+                    record('B Forward/Pick: no valid target', False)
 
-            goal_marker_id = self.get_parameter(
-                prefix + 'goal_marker_id').value
+                # Manipulator timeout or unknown execution raises before this point.
+                self.virtual_select_pub.publish(Int32(data=-1))
+                self.set_detector('yolo', False)
+                record('B Backup', self.nav2_backup_from_a('B'))
 
-            goal_pose_list = self.get_parameter(
-                prefix + 'goal_pose').value
+            # B and C are on the same lower side of the H map.
+            # No A->C corridor waypoints, no intermediate orientation goals.
+            if record('Navigation C', self.navigate_step(c_pose, 'C')):
+                self.set_detector('aruco', True)
+                record('C Parking', self.park(goal_marker))
+                if self.get_locked_object(goal_marker) is not None:
+                    record('C Forward', self.safe_forward())
+                    record('C Place', self.manipulate_step('place_physical', object_name, goal_marker))
+                else:
+                    record('C Forward/Place: no valid target', False)
+                self.set_detector('aruco', False)
 
-            end_pose_list = self.get_parameter(
-                prefix + 'end_pose').value
-
-            # 2. Virtual Marker 실행 상태 확인
-            if not self.virtual_param_client.wait_for_service(
-                timeout_sec=5.0
-            ):
-                raise RuntimeError('Virtual Marker unavailable')
-
-            req = GetParameters.Request()
-            req.names = [
-                'test_mode',
-                'offset_calibrated',
-                'marker_id'
-            ]
-
-            response = wait_future(
-                self.virtual_param_client.call_async(req), 5.0)
-
-            test_mode = response.values[0].bool_value
-            calibrated = response.values[1].bool_value
-            marker_id = response.values[2].integer_value
-
-            if test_mode or not calibrated:
-                raise RuntimeError(
-                    'Virtual Marker calibration required')
-
-            if marker_id != target_marker_id:
-                raise RuntimeError('Virtual Marker ID mismatch')
-           
-            # YOLO 인식 대상 설정
-            if not self.yolo_param_client.wait_for_service(
-               timeout_sec=5.0
-            ):
-               raise RuntimeError('YOLO unavailable')
-
-            req = SetParameters.Request()
-
-            req.parameters = [
-                   Parameter(
-                      'target_class',
-                       value=self.target_class
-                   ).to_parameter_msg()
-            ]
-
-            response = wait_future(
-                    self.yolo_param_client.call_async(req), 5.0
-            )
-
-            if len(response.results) != 1 or not response.results[0].successful:
-               raise RuntimeError('Target class setting failed')
-
-            self.get_logger().info(
-                    f'Target object: {self.target_class}'
-            )
-             
-            # 3. 초기 위치 설정
-            if not self.set_initial_pose():
-                raise RuntimeError('Initial pose failed')
-
-            nav_client = ActionClient(
-                self, NavigateToPose, 'navigate_to_pose')
-
-            if not nav_client.wait_for_server(timeout_sec=10.0):
-                raise RuntimeError('Nav2 unavailable')
-
-            # 4. B 위치 이동
-            motion_started = True
-            navigate(goal_pose_list, 'B')
-
-            # 5. Virtual Marker 최초 인식
-            self.set_detector('yolo', True)
-            self.virtual_status = {}
-
-            selection_since = self.get_clock().now().nanoseconds
-
-            self.virtual_select_pub.publish(
-                Int32(data=target_marker_id)
-            )
-
-            if not self.wait_virtual_marker(
-                target_marker_id,
-                selection_since,
-                timeout=20.0,
-                acquired_since=selection_since
-            ):
-                raise RuntimeError(
-                    'Virtual Marker not detected'
-                )
-
-            self.get_logger().info(
-                'Virtual Marker coordinate locked.'
-            )
-
-            # 6. Virtual Marker Parking
-            
-            marker_msg = Int32()
-            marker_msg.data = target_marker_id
-
-            self.parking_event.clear()
-
-            motion_started = True
-            parking_started = True
-            self.parking_in_progress = True
-
-            self.target_marker_pub.publish(marker_msg)
-
-            if (not self.parking_event.wait(timeout=20.0) or not self.parking_result):
-                raise RuntimeError(
-                    'Pick parking timeout'
-                )
-
-            parking_started = False
-            self.parking_in_progress = False
-
-            self.get_logger().info(
-                'Virtual Marker parking completed.'
-            )
-
-                        # 7. 고정 좌표 기준 Pick
-
-            since = self.get_clock().now().nanoseconds
-
-            target = self.wait_virtual_marker(
-                target_marker_id,
-                since,
-                timeout=5.0,
-                acquired_since=selection_since
-            )
-
-            if target is None:
-                raise RuntimeError(
-                    'Locked target TF unavailable'
-                )
-
-            x, y, z = target['grasp_ref']
-
-            pick_msg = String()
-
-            pick_msg.data = (
-                f'pick_virtual:{object_name}:{x}:{y}:{z}'
-            )
-
-            self.manipulator_event.clear()
-
-            self.manipulator_pub.publish(pick_msg)
-
-            if (not self.manipulator_event.wait(timeout=60.0) or not self.manipulator_result):
-                raise RuntimeError('Pick timeout')
-
-            self.get_logger().info('Pick completed.')
-            self.virtual_select_pub.publish(
-                Int32(data=-1)
-            )
-
-            self.set_detector('yolo', False)
-            if not self.safe_backup():
-              self.get_logger().warn('Backup failed. Continue navigation.')
-
-            # 8. C 위치 이동
-            navigate(end_pose_list, 'C')
-
-            # 9. 실제 ArUco Parking
-            self.set_detector('aruco', True)
-            parking(goal_marker_id)
-
-            # 10. Place
-            manipulate('place_target')
-
-            self.get_logger().info('Place completed.')
-
-            # 11. 종료
-            self.get_logger().info('Scenario 2 completed.')
-            completed = True
-
-        except Exception as e:
-
-            self.get_logger().error(
-                f'Scenario 2 failed: {e}')
-
-            if motion_started:
-                self.target_marker_pub.publish(
-                    Int32(data=-1))
-
-                self.get_logger().error(
-                    'Check robot state before restarting Core.')
-
+            if failures:
+                self.get_logger().warn(f'Scenario 2 finished with failures: {failures}')
+            else:
+                self.get_logger().info('Scenario 2 completed successfully.')
+            self.scenario_running = False
         finally:
-
+            # The outer run_with_perception handler preserves the fatal/unknown
+            # execution latch and disables detectors. Do not clear that latch here.
             self.virtual_select_pub.publish(Int32(data=-1))
-
-            # 주행 이후 실패 시 중복 실행 방지
-            self.scenario_running = motion_started and not completed
+            if not self.parking_in_progress:
+                self.target_marker_pub.publish(Int32(data=-1))
 
 
 def main(args=None):
