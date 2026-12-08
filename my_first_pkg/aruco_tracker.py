@@ -76,6 +76,7 @@ class ArUcoTracker(Node):
             self.target_marker_callback,
             10
         )
+        self.create_subscription(Int32, '/scenario1/target_marker_id', self.target_marker_callback, 10)
         self.visible_markers_pub = self.create_publisher(
             Int32MultiArray,
             '/aruco/visible_markers',

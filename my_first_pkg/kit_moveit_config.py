@@ -12,7 +12,7 @@ def _yaml(pkg, *path):
         return yaml.safe_load(f)
 
 
-def build(use_sim_time=False, position_only_ik=None, vel_scale=0.1, acc_scale=0.1, segment_fraction=0.002):
+def build(use_sim_time=False, position_only_ik=None, vel_scale=0.35, acc_scale=0.35, segment_fraction=0.002):
     cfg_pkg = 'turtlebot3_manipulation_moveit_config'
     urdf = xacro.process_file(os.path.join(
         get_package_share_directory('my_first_pkg'),

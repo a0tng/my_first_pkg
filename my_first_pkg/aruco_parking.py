@@ -47,9 +47,10 @@ class ArUcoParking(Node):
     LINEAR_SPEED = 0.10
     ANGULAR_SPEED = 0.5
 
-    FORWARD_SPEED = 0.08  # maximum; slow near the 5 cm target
+    FORWARD_SPEED = 0.08  # maximum; slow near the distance target
     FORWARD_TIME = 2.0
     FORWARD_DISTANCE = 0.05
+    S1_FORWARD_DISTANCE = 0.07
     FORWARD_DISTANCE_TOL = 0.005
     FORWARD_ODOM_MAX_AGE = 0.5
 
@@ -87,6 +88,7 @@ class ArUcoParking(Node):
         self.create_subscription(
             Int32, '/target_marker_id', self.select, 10
         )
+        self.create_subscription(Int32, '/scenario1/target_marker_id', self.select_s1, 10)
 
         self.create_subscription(
             LaserScan, '/scan',
@@ -103,6 +105,10 @@ class ArUcoParking(Node):
         )
 
         self.mode = 'idle'
+        self._s1_park = False
+        self._s1_pre_decided = False
+        self._s1_pre = None
+        self._s1_visual = None
         self.target = None
         self.locked = None
         self.lock_samples = []
@@ -526,7 +532,10 @@ class ArUcoParking(Node):
         elif old_mode == 'motion':
             self.motion_done.publish(Bool(data=ok))
 
-    def select(self, msg):
+    def select_s1(self, msg):
+        self.select(msg, scenario1=True)
+
+    def select(self, msg, scenario1=False):
 
         if msg.data == -1:
 
@@ -535,6 +544,8 @@ class ArUcoParking(Node):
             else:
                 self.stop()
 
+            self._s1_park = False
+            self._s1_pre = self._s1_visual = None
             self.target = None
             self.locked = None
             self.lock_samples.clear()
@@ -544,6 +555,9 @@ class ArUcoParking(Node):
         if self.mode != 'idle':
             return
 
+        self._s1_park = scenario1 and msg.data != 200
+        self._s1_pre_decided = False
+        self._s1_pre = self._s1_visual = None
         self.target = msg.data
         self.search_origin_yaw = None
         self.search_leg = 0
@@ -717,6 +731,8 @@ class ArUcoParking(Node):
 
                     if np.linalg.norm(p - old_p) <= 0.04:
 
+                        if self._s1_park:
+                            self._s1_visual = (p.copy(), raw.header.stamp)
                         p = 0.7 * old_p + 0.3 * p
 
                         self.locked = (
@@ -939,6 +955,45 @@ class ArUcoParking(Node):
 
     # ---------------- 메인 제어 루프 ----------------
 
+    def s1_pre_candidate(self, p, n, b, rot, remaining):
+        # Distances in metres. n points outward from marker toward robot.
+        offset = b[:2] - p[:2]
+        axial = float(np.dot(offset, n))
+        lateral = abs(float(np.dot(offset, [-n[1], n[0]])))
+        if lateral <= 0.035 or axial < 0.455:
+            return None
+        pre = p[:2] + 0.42 * n
+        final = p[:2] + self.PARKING_DISTANCE * n
+        rel = rot.inv().apply([pre[0]-b[0], pre[1]-b[1], 0.0])
+        if rel[0] <= 0.0 or math.hypot(rel[0], rel[1]) <= 0.035:
+            return None
+        # Nominal planning heuristic only, not a guaranteed arrival time.
+        estimate = (np.linalg.norm(pre-b[:2]) + np.linalg.norm(final-pre)) / 0.06 + 3.0
+        if not math.isfinite(estimate) or remaining < estimate:
+            return None
+        return pre.copy()
+
+    def s1_visual_heading(self, heading, p, n, b, rot):
+        # Only assist the law of the existing target-point controller.
+        # Do not turn toward a center bearing that conflicts with the normal goal.
+        if self._s1_visual is None:
+            return None
+        raw, stamp = self._s1_visual
+        if not self.fresh(stamp, 0.5):
+            return None
+        lateral = abs(float(np.dot(b[:2]-p[:2], [-n[1], n[0]])))
+        if lateral > 0.035:
+            return None
+        center = rot.inv().apply([raw[0]-b[0], raw[1]-b[1], 0.0])
+        if center[0] <= 0.0:
+            return None
+        bearing = math.atan2(center[1], center[0])
+        delta = math.atan2(math.sin(bearing-heading), math.cos(bearing-heading))
+        if abs(delta) > 0.10 or heading*bearing < 0.0:
+            return None
+        # 30% visual correction; no new alignment state or extra rotation at goal.
+        return heading + 0.3 * delta
+
     def tick(self):
 
         now = time.monotonic()
@@ -984,6 +1039,8 @@ class ArUcoParking(Node):
 
             # Real and virtual Forward use measured displacement, max 2 s.
             progress = None
+            target_distance = (self.S1_FORWARD_DISTANCE if self._s1_forward
+                               else self.FORWARD_DISTANCE)
             if self.motion_speed > 0.0:
                 try:
                     progress = self.forward_progress()
@@ -991,7 +1048,7 @@ class ArUcoParking(Node):
                     self.finish(False, 'Forward odometry unavailable')
                     return
 
-                if progress >= self.FORWARD_DISTANCE:
+                if progress >= target_distance:
                     self.finish(True, f'Forward distance reached: {progress:.3f}m')
                     return
 
@@ -1006,7 +1063,7 @@ class ArUcoParking(Node):
 
                 if progress is not None:
                     ok = ok and progress >= (
-                        self.FORWARD_DISTANCE - self.FORWARD_DISTANCE_TOL
+                        target_distance - self.FORWARD_DISTANCE_TOL
                     )
                     self.finish(ok, f'Forward time ended: {progress:.3f}m')
                 else:
@@ -1023,7 +1080,7 @@ class ArUcoParking(Node):
             # Taper speed near the distance target, preserving all collision gates.
             speed = self.motion_speed
             if progress is not None:
-                remaining = max(0.0, self.FORWARD_DISTANCE - progress)
+                remaining = max(0.0, target_distance - progress)
                 speed = min(speed, max(0.03, 2.0 * remaining))
             if not self.safe_publish(speed, 0.0):
                 self.finish(False, 'Motion blocked')
@@ -1095,6 +1152,24 @@ class ArUcoParking(Node):
         parking_distance = (self.VIRTUAL_PARKING_DISTANCE
                             if self.target == 200 else self.PARKING_DISTANCE)
         goal = p[:2] + parking_distance * n
+        pre_active = False
+        if self._s1_park:
+            if not self._s1_pre_decided:
+                self._s1_pre_decided = True
+                self._s1_pre = self.s1_pre_candidate(p, n, b, rot, self.parking_end-now)
+                self.get_logger().info('S1 parking: ' + ('one-shot pre-alignment' if self._s1_pre is not None else 'direct normal goal'))
+            if self._s1_pre is not None:
+                pre = self._s1_pre
+                rel_pre = rot.inv().apply([pre[0]-b[0], pre[1]-b[1], 0.0])
+                # No reverse, no repeated pre-goal generation, no extra alignment stop.
+                final_eta = np.linalg.norm(goal-b[:2]) / 0.06 + 2.0
+                if (math.hypot(rel_pre[0], rel_pre[1]) <= 0.035
+                        or rel_pre[0] <= 0.0 or self.parking_end-now < final_eta):
+                    self._s1_pre = None
+                    self.get_logger().info('S1 parking: continue direct normal goal')
+                else:
+                    goal = pre
+                    pre_active = True
 
         rel = rot.inv().apply([
             goal[0] - b[0],
@@ -1114,7 +1189,7 @@ class ArUcoParking(Node):
             normal[1], normal[0]
         )
 
-        if distance <= self.POSITION_TOLERANCE:
+        if not pre_active and distance <= self.POSITION_TOLERANCE:
 
             if abs(yaw_error) <= self.ANGLE_TOLERANCE:
                 self.finish(True, 'Parking completed')
@@ -1152,6 +1227,15 @@ class ArUcoParking(Node):
 
             if abs(heading) > 0.5:
                 v = 0.0
+
+            if self._s1_park and not pre_active:
+                visual = self.s1_visual_heading(heading, p, n, b, rot)
+                if visual is not None:
+                    w = float(np.clip(1.4 * visual, -0.40, 0.40))
+                    # Keep normal-target distance law; visual aid cannot increase speed.
+                    v = min(v, 0.09, max(0.04, 0.55 * distance))
+                    if abs(visual) > 0.10 or abs(heading) > 0.10:
+                        v = 0.0
 
         if not self.safe_publish(v, w):
             self.finish(False, 'Parking blocked')

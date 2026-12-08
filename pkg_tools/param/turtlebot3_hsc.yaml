@@ -144,7 +144,7 @@ controller_server:
       prune_distance: 0.5
       forward_prune_distance: 0.6
 
-      angular_dist_threshold: 1.57
+      angular_dist_threshold: 0.785
       forward_sampling_distance: 0.15
       rotate_to_heading_angular_vel: 0.6
       max_angular_accel: 3.2
@@ -156,11 +156,11 @@ controller_server:
       publish_cost_grid_pc: False
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.2
+      max_vel_x: 0.26
       max_vel_y: 0.0
-      max_vel_theta: 0.6
+      max_vel_theta: 1.0
       min_speed_xy: 0.0
-      max_speed_xy: 0.2
+      max_speed_xy: 0.26
       min_speed_theta: 0.0
 
       acc_lim_x: 1.0
@@ -213,7 +213,7 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0
-        inflation_radius: 0.3
+        inflation_radius: 0.22
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -263,7 +263,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0
-        inflation_radius: 0.3
+        inflation_radius: 0.35
       always_send_full_costmap: True
 
 map_server:
@@ -346,7 +346,7 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.20, 0.0, 1.0]
+    max_velocity: [0.26, 0.0, 1.0]
     min_velocity: [-0.15, 0.0, -1.0]
     max_accel: [1.0, 0.0, 3.2]
     max_decel: [-1.0, 0.0, -3.2]

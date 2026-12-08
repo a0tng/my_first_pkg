@@ -59,6 +59,7 @@ class Core(Node):
             '/target_marker_id',
             10
         )
+        self.s1_target_marker_pub = self.create_publisher(Int32, '/scenario1/target_marker_id', 10)
         self.manipulator_pub = self.create_publisher(
             String,
             '/manipulator_control',
@@ -628,7 +629,7 @@ class Core(Node):
             self.get_logger().info(
                 f'Forward displacement: '
                 f'{distance * 100:.1f} cm '
-                f'(nominal: 5.0 cm)'
+                f'(nominal: {7.0 if scenario1 else 5.0:.1f} cm)'
             )
 
         else:
@@ -682,15 +683,14 @@ class Core(Node):
         except TransformException:
             return None
     
-    def park(self, marker_id):
+    def park(self, marker_id, scenario1=False):
 
         self.parking_result = False
         self.parking_event.clear()
         self.parking_in_progress = True
 
-        self.target_marker_pub.publish(
-            Int32(data=marker_id)
-        )
+        publisher = self.s1_target_marker_pub if scenario1 else self.target_marker_pub
+        publisher.publish(Int32(data=marker_id))
 
         # 실물: 정면 3초 + 제한 탐색 최대 12초 + Parking 15초 + 여유 2초
         # Virtual Marker also uses the bounded search.
@@ -756,9 +756,9 @@ class Core(Node):
             return self.safe_backup()
 
         goal = BackUp.Goal()
-        goal.target.x = -0.20
-        goal.speed = 0.05
-        goal.time_allowance.sec = 8
+        goal.target.x = -0.40 if area == 'A' else -0.20
+        goal.speed = 0.10 if area == 'A' else 0.05
+        goal.time_allowance.sec = 12 if area == 'A' else 8
         future = client.send_goal_async(goal)
         try:
             handle = self.wait_future(future, 5.0)
@@ -776,7 +776,7 @@ class Core(Node):
             return False
         result_future = handle.get_result_async()
         try:
-            result = self.wait_future(result_future, 10.0)
+            result = self.wait_future(result_future, 15.0 if area == 'A' else 10.0)
         except TimeoutError:
             self.wait_future(handle.cancel_goal_async(), 3.0)
             result = self.wait_future(result_future, 5.0)
@@ -785,7 +785,7 @@ class Core(Node):
                                  GoalStatus.STATUS_CANCELED):
             raise RuntimeError(f'{area} Nav2 BackUp termination unknown')
         ok = result.status == GoalStatus.STATUS_SUCCEEDED
-        self.get_logger().info(f'{area} Nav2 BackUp 20cm: {ok}')
+        self.get_logger().info(f'{area} Nav2 BackUp {abs(goal.target.x)*100:.0f}cm: {ok}')
         return ok
 
     def navigate_c_via_corridor(self, end_pose):
@@ -1007,7 +1007,7 @@ class Core(Node):
         raise RuntimeError('Scenario 1 arm progress/termination unknown; base inhibited')
 
     def s1_approach(self, area, marker, command, object_name, record):
-        record(f'{area} Parking', self.park(marker))
+        record(f'{area} Parking', self.park(marker, scenario1=True))
         point = self.get_locked_object(marker)
         if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
             self.stop_parking()
