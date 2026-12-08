@@ -13,7 +13,7 @@ import math
 from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
-from nav2_msgs.action import NavigateToPose, BackUp
+from nav2_msgs.action import NavigateToPose, NavigateThroughPoses, BackUp
 from tf2_ros import Buffer, TransformListener, TransformException
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -120,6 +120,8 @@ class Core(Node):
         self.nav_client = ActionClient(
             self, NavigateToPose, '/navigate_to_pose'
         )
+
+        self.nav_through_client = ActionClient(self, NavigateThroughPoses, '/navigate_through_poses')
 
         # Nav2 Humble collision-checked BackUp action, separate from DWB.
         self.backup_nav_client = ActionClient(self, BackUp, '/backup')
@@ -562,11 +564,50 @@ class Core(Node):
         return self.motion_result
 
     
+    def wait_forward_stationary(self):
+        # Ensure the base has actually stopped before starting the arm.
+        # Three distinct fresh TF observations, two stationary intervals.
+        deadline = time.monotonic() + 1.2
+        prev = None
+        stable = 0
+        while rclpy.ok() and time.monotonic() < deadline:
+            try:
+                tf = self.tf_buffer.lookup_transform('odom', 'base_link', Time())
+                ns = Time.from_msg(tf.header.stamp).nanoseconds
+                age = (self.get_clock().now().nanoseconds - ns) / 1e9
+                p, q = tf.transform.translation, tf.transform.rotation
+                xy = (p.x, p.y)
+                quat = (q.x, q.y, q.z, q.w)
+                norm = math.sqrt(sum(v*v for v in quat))
+                if (-0.05 <= age <= 0.25 and all(math.isfinite(v) for v in xy + quat)
+                        and 0.9 <= norm <= 1.1):
+                    quat = tuple(v / norm for v in quat)
+                    if prev is None:
+                        prev = (ns, xy, quat)
+                    elif ns > prev[0] and ns - prev[0] >= 80_000_000:
+                        dt = (ns - prev[0]) / 1e9
+                        speed = math.hypot(xy[0]-prev[1][0], xy[1]-prev[1][1]) / dt
+                        dot = abs(sum(a*b for a,b in zip(quat, prev[2])))
+                        angular = 2.0 * math.acos(min(1.0, dot)) / dt
+                        stable = stable + 1 if speed <= 0.01 and angular <= 0.05 else 0
+                        prev = (ns, xy, quat)
+                        if stable >= 2:
+                            return True
+                else:
+                    prev, stable = None, 0
+            except TransformException:
+                prev, stable = None, 0
+            time.sleep(0.10)
+        return False
+
     def safe_forward(self):
 
         before = self.get_base_xy()
 
         ok = self.timed_motion(True)
+        if not self.wait_forward_stationary():
+            self.stop_parking()
+            raise RuntimeError('Forward termination not physically confirmed; arm inhibited')
 
         after = self.get_base_xy()
 
@@ -741,18 +782,27 @@ class Core(Node):
         return ok
 
     def navigate_c_via_corridor(self, end_pose):
-        # Static map checked: map.pgm blob 288a1592333307adb352657c5d643909090404bd.
-        # Approach the central opening facing south; leave it facing east.
-        # Keep final C marker-facing orientation unchanged.
-        route = (
-            ('H entry', [-0.135, 0.45, 0.0, 0.0, 0.0, -0.70710678, 0.70710678]),
-            ('H exit', [-0.135, -0.45, 0.0, 0.0, 0.0, 0.0, 1.0]),
-        )
-        for name, pose in route:
-            if not self.navigate_step(pose, name):
-                self.get_logger().warn(f'{name} failed; try final C goal once')
-                break
-        return self.navigate_step(end_pose, 'C')
+        # Same static map coordinates. Intermediate quaternions are valid placeholders;
+        # no intermediate goal-checker orientation alignment is requested.
+        from ament_index_python.packages import get_package_share_directory
+        from pathlib import Path
+        client = self.nav_through_client
+        bt = Path(get_package_share_directory('my_first_pkg')) / 'pkg_tools/param/navigate_h_corridor.xml'
+        if not bt.is_file() or not client.wait_for_server(timeout_sec=3.0):
+            self.get_logger().warn('H corridor action/BT unavailable; try final C once')
+            return self.navigate_step(end_pose, 'C')
+        goal = NavigateThroughPoses.Goal()
+        goal.poses = [self.list_to_pose_stamped(p) for p in (
+            [-0.135, 0.45, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [-0.135, -0.45, 0.0, 0.0, 0.0, 0.0, 1.0],
+            end_pose)]
+        goal.behavior_tree = str(bt)
+        ok = self.navigate_action(client, goal, 'H corridor -> C')
+        if not ok:
+            # A terminal failure only. No new command after unknown acceptance/end.
+            self.get_logger().warn('H corridor failed; try final C once')
+            return self.navigate_step(end_pose, 'C')
+        return True
 
     def navigate_step(self, pose_list, name):
 
@@ -763,7 +813,10 @@ class Core(Node):
         goal = NavigateToPose.Goal()
         goal.pose = self.list_to_pose_stamped(pose_list)
 
-        future = self.nav_client.send_goal_async(goal)
+        return self.navigate_action(self.nav_client, goal, name)
+
+    def navigate_action(self, client, goal, name):
+        future = client.send_goal_async(goal)
 
         try:
             handle = self.wait_future(future, 5.0)

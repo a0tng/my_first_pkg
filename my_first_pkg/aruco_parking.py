@@ -11,10 +11,12 @@ from rclpy.qos import qos_profile_sensor_data
 
 from geometry_msgs.msg import Twist, TransformStamped
 from sensor_msgs.msg import LaserScan
+from nav_msgs.msg import Odometry
 from std_msgs.msg import Int32, Bool
 from std_srvs.srv import SetBool, Trigger
 
 from scipy.spatial.transform import Rotation
+from scipy.spatial import cKDTree
 
 from tf2_ros import (
     Buffer,
@@ -131,6 +133,31 @@ class ArUcoParking(Node):
         self.blocked_scan_ns = 0
         self.motion_requested_at = 0.0
 
+        # Cache scan geometry and projected scan; rebuild only on new data.
+        self._angle_key = None
+        self._cos = self._sin = None
+        self._scan_world = None
+        self._scan_tree = None
+        self._front_invalid = True
+        self._blocked_raw = None
+        self._forward_tracked_ns = -1
+        self._forward_base = None
+        self._forward_pose = None
+        self._forward_odom = None
+        self._forward_last_cmd = 0.0
+        self._motion_request_ns = 0
+        self._forward_config = None
+        self.create_subscription(Odometry, '/odom', self.forward_odom_callback,
+                                 qos_profile_sensor_data)
+        # These defaults are conservative candidates, NOT measured hardware limits.
+        # A smaller blind-zone floor requires verified hardware, not merely this flag.
+        self.declare_parameter('forward_calibrated', False)
+        self.declare_parameter('forward_sensor_min', 0.16)
+        self.declare_parameter('forward_front_extent', self.FORWARD_FRONT_MIN)
+        self.declare_parameter('forward_clearance', self.FORWARD_LIDAR_MARGIN)
+        self.declare_parameter('forward_stop_delay', 0.20)
+        self.declare_parameter('forward_brake_decel', 0.30)
+
         self.create_timer(0.1, self.tick)
 
         self.get_logger().info('Parking controller ready')
@@ -163,45 +190,216 @@ class ArUcoParking(Node):
     # ---------------- LiDAR ----------------
 
     def scan_callback(self, msg):
-
-        if (
-            msg.header.frame_id.lstrip('/') != 'base_scan'
-            or not self.fresh(msg.header.stamp)
-        ):
+        if (msg.header.frame_id.lstrip('/') != 'base_scan'
+                or not self.fresh(msg.header.stamp)):
             self.scan = None
             return
-
-        ranges = np.asarray(msg.ranges)
-
-        angles = (
-            msg.angle_min
-            + np.arange(len(ranges)) * msg.angle_increment
-        )
-
-        valid = (
-            np.isfinite(ranges)
-            & (ranges >= msg.range_min)
-            & (ranges <= msg.range_max)
-        )
-
-        if not np.any(valid | np.isposinf(ranges)):
+        ns = Time.from_msg(msg.header.stamp).nanoseconds
+        if self.scan_stamp is not None and ns <= Time.from_msg(self.scan_stamp).nanoseconds:
+            return  # duplicates/out-of-order packets never replace newer observations
+        rmin, rmax = float(msg.range_min), float(msg.range_max)
+        if not (math.isfinite(rmin) and math.isfinite(rmax) and 0.0 < rmin < rmax
+                and math.isfinite(msg.angle_min) and math.isfinite(msg.angle_increment)
+                and msg.angle_increment != 0.0):
             self.scan = None
             return
-
-        # URDF: LiDAR는 base_link보다 24mm 뒤에 위치
-        x = ranges[valid] * np.cos(angles[valid]) - 0.024
-        y = ranges[valid] * np.sin(angles[valid])
-
-        self.scan = (x, y)
-        self.scan_min = msg.range_min
+        ranges = np.asarray(msg.ranges, dtype=float)
+        if ranges.size == 0:
+            self.scan = None
+            return
+        key = (ranges.size, msg.angle_min, msg.angle_increment)
+        if key != self._angle_key:
+            angles = msg.angle_min + np.arange(ranges.size) * msg.angle_increment
+            self._cos, self._sin = np.cos(angles), np.sin(angles)
+            self._angle_key = key
+        valid = np.isfinite(ranges) & (ranges >= rmin) & (ranges <= rmax)
+        no_return = np.isposinf(ranges)
+        if not np.any(valid | no_return):
+            self.scan = None
+            return
+        # Do not interpret invalid/under-range frontal measurements as free space.
+        # +inf remains the existing LaserScan no-return convention, not proof of clearance.
+        # A partial scan must not be mistaken for 360-degree coverage.
+        full_scan = abs(msg.angle_increment) * (ranges.size - 1) >= 2.0 * math.pi - 0.10
+        self._front_invalid = (not full_scan or
+                               bool(np.any((self._cos > 0.0) & ~(valid | no_return))))
+        self.scan = (ranges[valid] * self._cos[valid] - 0.024,
+                     ranges[valid] * self._sin[valid])
+        self.scan_min = rmin
         self.scan_stamp = msg.header.stamp
         self.scan_received = time.monotonic()
+        self._scan_world = self._scan_tree = None
 
     # ---------------- 속도 제어 ----------------
 
     def stop(self):
 
         self.vel.publish(Twist())
+
+    def forward_odom_callback(self, msg):
+        # Cache only the newest measured twist; no TF or arrays in the callback.
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        if self._forward_odom is not None and stamp <= self._forward_odom[0]:
+            return
+        if msg.header.frame_id.lstrip('/') != 'odom' or msg.child_frame_id.lstrip('/') not in ('base_link', 'base_footprint'):
+            self._forward_odom = (stamp, float('nan'), float('nan'), float('nan'))
+            return
+        t = msg.twist.twist
+        self._forward_odom = (stamp, float(t.linear.x), float(t.linear.y), float(t.angular.z))
+
+    def read_forward_config(self):
+        calibrated = bool(self.get_parameter('forward_calibrated').value)
+        names = ('forward_sensor_min', 'forward_front_extent', 'forward_clearance',
+                 'forward_stop_delay', 'forward_brake_decel')
+        values = [float(self.get_parameter(n).value) for n in names]
+        bounds = ((0.02, 1.0), (0.05, 1.0), (0.03, 0.50), (0.05, 2.0), (0.05, 5.0))
+        if not all(math.isfinite(v) and lo <= v <= hi for v, (lo, hi) in zip(values, bounds)):
+            raise ValueError('Forward safety parameters invalid')
+        sensor, extent, clearance, delay, decel = values
+        if not calibrated:
+            # No measured calibration: never reduce the old blind-zone/geometry floor
+            # or the old 0.4 s prediction, and do not assume stronger brakes.
+            sensor, extent = max(sensor, 0.16), max(extent, self.FORWARD_FRONT_MIN)
+            delay, decel = max(delay, 0.20), min(decel, 0.30)
+        return calibrated, sensor, extent, clearance, delay, decel
+
+    @staticmethod
+    def stopping_distance(speed, delay, decel):
+        return speed * delay + speed * speed / (2.0 * decel)
+
+    @staticmethod
+    def stopping_speed(distance, delay, decel):
+        if distance <= 0.0:
+            return 0.0
+        if math.isinf(distance):
+            return float('inf')
+        # Stable positive root of v*T + v^2/(2*a) <= distance.
+        return (2.0 * decel * distance /
+                (math.sqrt((decel * delay)**2 + 2.0 * decel * distance) + decel * delay))
+
+    def points_to_odom(self, points, stamp):
+        # Use acquisition-time TF, not current robot-relative point coordinates.
+        tr = self.tf.lookup_transform('odom', 'base_link', Time.from_msg(stamp))
+        p, rot = self.unpack(tr)
+        matrix = rot.as_matrix()[:2, :2]
+        result = points @ matrix.T + p[:2]
+        if not np.all(np.isfinite(result)):
+            raise ValueError('Nonfinite LiDAR transform')
+        return result
+
+    def scan_world(self):
+        if self._scan_world is None:
+            x, y = self.scan
+            self._scan_world = self.points_to_odom(np.column_stack((x, y)), self.scan_stamp)
+        return self._scan_world
+
+    def remember_blocked(self, points):
+        self.front_blocked = True
+        self.blocked_points = None
+        # Deferred projection avoids TF lookup on the collision-stop path.
+        self._blocked_raw = (points.copy(), self.scan_stamp)
+        self.blocked_scan_ns = Time.from_msg(self.scan_stamp).nanoseconds
+
+    def match_blocked(self):
+        if not self.front_blocked:
+            return True
+        ns = Time.from_msg(self.scan_stamp).nanoseconds
+        if ns == self.blocked_scan_ns:
+            return True  # checked once per new scan; start_motion requires a new scan
+        if ns < self.blocked_scan_ns:
+            return False
+        try:
+            if self.blocked_points is None:
+                if self._blocked_raw is None:
+                    return False
+                points, stamp = self._blocked_raw
+                self.blocked_points = self.points_to_odom(points, stamp)
+            world = self.scan_world()
+            if len(world) == 0 or len(self.blocked_points) == 0:
+                return False
+            if self._scan_tree is None:
+                self._scan_tree = cKDTree(world)
+            dist, idx = self._scan_tree.query(self.blocked_points, k=1,
+                                              distance_upper_bound=0.03)
+            if not np.all(np.isfinite(dist)):
+                return False  # disappeared into blind zone or no longer matched
+            self.blocked_points = world[np.unique(idx)].copy()
+            self.blocked_scan_ns = ns
+            self._blocked_raw = None
+            return True
+        except (TransformException, ValueError):
+            return False
+
+    def publish_forward(self, requested):
+        """One straight swept corridor + braking-speed bound, not five pose projections."""
+        def blocked(reason):
+            self.stop()
+            self.get_logger().warn(reason, throttle_duration_sec=1.0)
+            return False
+
+        if self._front_invalid:
+            return blocked('Forward: invalid frontal LiDAR rays')
+        odom = self._forward_odom
+        now_ns = self.get_clock().now().nanoseconds
+        if (odom is None or not 0 <= now_ns - odom[0] <= 500_000_000
+                or not all(math.isfinite(v) for v in odom[1:])):
+            return blocked('Forward: measured odometry twist unavailable')
+        if abs(odom[3]) > 0.15 or abs(odom[2]) > 0.02 or odom[1] < -0.02:
+            return blocked('Forward: non-straight base motion')
+        if self._forward_pose is None or self._forward_config is None:
+            return blocked('Forward: pose or safety config unavailable')
+        if not self.match_blocked():
+            return blocked('Forward: previous obstacle lost; no blind advance')
+        try:
+            world = self.scan_world()
+            p, rot = self._forward_pose
+            # Transform old scan to the current body frame: compensates ego-motion.
+            xy = (world - p[:2]) @ rot.as_matrix()[:2, :2]
+        except (TransformException, ValueError):
+            return blocked('Forward: scan-time TF unavailable')
+        calibrated, sensor, extent, clearance, delay, decel = self._forward_config
+        front = max(extent + clearance, max(self.scan_min, sensor) - 0.024 + clearance)
+        scan_age = max(0.0, (now_ns - Time.from_msg(self.scan_stamp).nanoseconds) / 1e9,
+                       time.monotonic() - self.scan_received)
+        reaction = delay + scan_age
+        if not calibrated:
+            reaction = max(reaction, self.FORWARD_PREDICTION_TIME)
+        x, y = xy[:, 0], xy[:, 1]
+        strip = np.abs(y) <= 0.173
+        if np.any(strip & (x >= -0.217) & (x < 0.0)):
+            return blocked('Forward: obstacle overlaps rear/side body envelope')
+        ahead = strip & (x >= 0.0)
+        nearest = float(np.min(x[ahead])) if np.any(ahead) else float('inf')
+        available = nearest - front
+        # Cache all nearby corridor returns for the next scan. Disappearance is a stop,
+        # never permission to enter a LiDAR blind zone.
+        ns = Time.from_msg(self.scan_stamp).nanoseconds
+        if ns != self._forward_tracked_ns:
+            near = ahead & (x <= front + 0.15)
+            if np.any(near):
+                self.front_blocked = True
+                self.blocked_points = world[near].copy()
+                self._blocked_raw = None
+                self.blocked_scan_ns = ns
+            else:
+                self.front_blocked = False
+                self.blocked_points = self._blocked_raw = None
+            self._forward_tracked_ns = ns
+        actual = max(math.hypot(odom[1], odom[2]), self._forward_last_cmd)
+        if available <= 0.0 or self.stopping_distance(actual, reaction, decel) > available:
+            return blocked(f'Forward: stop bound, obstacle={nearest:.3f}m floor={front:.3f}m')
+        # Reserve one control interval plus possible scan-age growth before the
+        # next tick. Otherwise a speed right at the bound can immediately fail
+        # the current-speed check when clearance shrinks.
+        allowed = self.stopping_speed(available, reaction + 0.20, decel)
+        speed = min(requested, allowed)
+        if speed < 0.015:
+            return blocked('Forward: insufficient clearance for controlled crawl')
+        cmd = Twist()
+        cmd.linear.x = float(speed)
+        self.vel.publish(cmd)
+        self._forward_last_cmd = speed
+        return True
 
     def safe_publish(self, v, w):
 
@@ -220,56 +418,20 @@ class ArUcoParking(Node):
         
         x, y = self.scan
 
-        # Parking에서 검출된 장애물을
-        # 현재 LiDAR 데이터로 다시 확인
-        is_forward = self.mode == 'motion' and v > 0.0
-
-        if v > 0.0 and self.front_blocked:
-
-            if self.blocked_points is None or len(x) == 0:
+        if self.mode == 'motion' and v > 0.0:
+            if abs(w) > 1e-6:
                 self.stop()
-                self.get_logger().warn('Previous obstacle not observable')
                 return False
+            return self.publish_forward(v)
+        if v > 0.0 and not self.match_blocked():
+            self.stop()
+            self.get_logger().warn('Previous obstacle match lost', throttle_duration_sec=1.0)
+            return False
 
-            points = np.column_stack((x, y))
-
-            delta = (
-                self.blocked_points[:, None, :]
-                - points[None, :, :]
-            )
-
-            distances = np.linalg.norm(delta, axis=2)
-            nearest = np.argmin(distances, axis=1)
-
-            # 이전 장애물이 근거리 사각지대로
-            # 사라졌다면 안전을 위해 정지
-            if np.any(
-                np.min(distances, axis=1) > 0.03
-            ):
-                self.stop()
-                self.get_logger().warn('Previous obstacle match lost')
-                return False
-
-            self.blocked_points = points[nearest].copy()
-
-            self.blocked_scan_ns = Time.from_msg(
-                self.scan_stamp
-            ).nanoseconds
-
-        front = self.FORWARD_FRONT_MIN if is_forward else 0.12
-        rear = 0.217
-        side = 0.173
-        margin = self.FORWARD_LIDAR_MARGIN if is_forward else 0.03
-        horizon = self.FORWARD_PREDICTION_TIME if is_forward else 0.4
-
-        # LiDAR 최소 측정거리 및 기존 안전여유 유지
+        front, rear, side = 0.12, 0.217, 0.173
         if v > 0.0 or abs(w) > 0.001:
-            front = max(
-                front,
-                max(self.scan_min, 0.16) - 0.024 + margin
-            )
-
-        for t in np.linspace(0.0, horizon, 5):
+            front = max(front, max(self.scan_min, 0.16) - 0.024 + 0.03)
+        for t in (0.0, 0.1, 0.2, 0.3, 0.4):
 
             theta = w * t
 
@@ -303,23 +465,12 @@ class ArUcoParking(Node):
                     (v > 0.0 or abs(w) > 0.001)
                     and np.any(blocked)
                 ):
-                    self.front_blocked = True
-
-                    self.blocked_points = np.column_stack(
-                        (x[blocked], y[blocked])
-                    )
-
-                    self.blocked_scan_ns = Time.from_msg(
-                        self.scan_stamp
-                    ).nanoseconds
+                    self.remember_blocked(np.column_stack((x[blocked], y[blocked])))
                     
                 self.stop()
 
                 self.get_logger().warn(
-                    (f'Forward collision: front={front:.3f}m, '
-                     f'limit={front + v * horizon:.3f}m, '
-                     f'horizon={horizon:.2f}s'
-                     if is_forward else 'Collision detected'),
+                    'Collision detected',
                     throttle_duration_sec=1.0
                 )
 
@@ -388,6 +539,7 @@ class ArUcoParking(Node):
         self.front_blocked = False
         self.blocked_points = None
         self.blocked_scan_ns = 0
+        self._blocked_raw = None
 
         self.search_end = (
             time.monotonic() + self.SEARCH_TIMEOUT
@@ -429,6 +581,16 @@ class ArUcoParking(Node):
                 self.get_logger().warn(response.message)
                 return response
 
+            try:
+                self._forward_config = self.read_forward_config()
+            except (ValueError, TypeError) as e:
+                self.stop()
+                response.success = False
+                response.message = str(e)
+                return response
+            self._forward_pose = self._forward_base = None
+            self._forward_last_cmd = 0.0
+            self._forward_tracked_ns = -1
             self.motion_speed = self.FORWARD_SPEED
             self.motion_duration = self.FORWARD_TIME
 
@@ -441,6 +603,7 @@ class ArUcoParking(Node):
         self.motion_last = None
         self.motion_origin = None
         self.motion_requested_at = time.monotonic()
+        self._motion_request_ns = self.get_clock().now().nanoseconds
         self.mode = 'motion'
 
         response.success = True
@@ -725,6 +888,7 @@ class ArUcoParking(Node):
         if not self.fresh(base.header.stamp, self.FORWARD_ODOM_MAX_AGE):
             raise ValueError('Forward odometry stale')
         p, rot = self.unpack(base)
+        self._forward_base, self._forward_pose = base, (p, rot)
         axis = rot.apply([1.0, 0.0, 0.0])[:2]
         length = np.linalg.norm(axis)
         if not np.all(np.isfinite(p)) or not np.isfinite(length) or length < 0.2:
@@ -757,32 +921,24 @@ class ArUcoParking(Node):
         # Forward / Backup
         if self.mode == 'motion':
             
-            # Parking에서 충돌 판정이 발생했다면
-            # Forward 시작 전 새로운 스캔을 한 번 확인
-            if (
-                self.motion_speed > 0.0
-                and self.motion_end is None
-                and self.front_blocked
-            ):
-
-                scan_ns = (
-                    Time.from_msg(
-                        self.scan_stamp
-                    ).nanoseconds
-                    if self.scan_stamp is not None
-                    else 0
-                )
-
-                if scan_ns <= self.blocked_scan_ns:
-
+            # Require a scan acquired after the request, and after any remembered
+            # blockage. Wait at rest for scan-time TF, never inside a TF callback.
+            if self.motion_speed > 0.0 and self.motion_end is None:
+                ready = False
+                if self.scan is not None and self.scan_stamp is not None:
+                    scan_ns = Time.from_msg(self.scan_stamp).nanoseconds
+                    ready = (scan_ns > max(self._motion_request_ns, self.blocked_scan_ns)
+                             and time.monotonic() - self.scan_received <= 0.7
+                             and self.fresh(self.scan_stamp))
+                    if ready:
+                        try:
+                            self.scan_world()
+                        except (TransformException, ValueError):
+                            ready = False
+                if not ready:
                     self.stop()
-
                     if now - self.motion_requested_at > 0.7:
-                        self.finish(
-                            False,
-                            'Fresh LiDAR unavailable'
-                        )
-
+                        self.finish(False, 'Fresh LiDAR/scan-time TF unavailable')
                     return
 
             # Real and virtual Forward use measured displacement, max 2 s.
@@ -843,9 +999,9 @@ class ArUcoParking(Node):
         # 최신 로봇 위치
         try:
 
-            base = self.tf.lookup_transform(
-                'odom', 'base_link', Time()
-            )
+            base = (self._forward_base if self.mode == 'motion' and
+                    self.motion_speed > 0.0 and self._forward_base is not None else
+                    self.tf.lookup_transform('odom', 'base_link', Time()))
 
             age_limit = (0.5 if self.mode == 'search' and
                          self.search_origin_yaw is not None else 1.0)
