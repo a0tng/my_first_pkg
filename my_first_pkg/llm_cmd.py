@@ -11,7 +11,7 @@ OLLAMA_URL = 'http://localhost:11434/api/generate'
 SYSTEM = (
     '너는 로봇 시나리오 선택 명령 파서다. '
     '반드시 JSON 한 개로만 답하라. '
-    '시나리오 1 또는 A 구역은 room1, '
+    '시나리오 1, A 구역, 물체 잡기 또는 작업 시작 명령은 room1, '
     '시나리오 2 또는 B 구역은 room2로 판단한다. '
     '병을 가져오라는 명령은 room2와 bottle, '
     '컵을 가져오라는 명령은 room2와 cup으로 판단한다. '
@@ -23,6 +23,29 @@ SYSTEM = (
 )
 
 ALLOWED = {'room1', 'room2'}
+
+def normalize_scenario(raw):
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip().lower()
+    if value in ('room1', 'a', 'a구역', 'a_zone', 'pick', 'scenario1'):
+        return 'room1'
+    if value in ('room2', 'b', 'b구역', 'b_zone', 'scenario2'):
+        return 'room2'
+    return None
+
+
+def fallback_room1(text):
+    # Deliberately narrower than Final's substring rules: do not initiate a
+    # whole autonomous run on a negated, ambiguous, or C-only command.
+    clean = ''.join(text.lower().split()).rstrip('.!。')
+    return clean in {
+        'a', 'room1', 'scenario1', '시나리오1', '시나리오1실행',
+        '시나리오1시작', '시나리오1실행해', '시나리오1시작해',
+        'a구역', 'a구역으로가', 'a구역으로이동해', 'a구역으로가줘',
+        '작업시작', '작업시작해', '시작', '시작해', '물체잡기', '물체잡아',
+    }
+
 
 def start_ollama():
     try:
@@ -54,23 +77,30 @@ class LlmCmd(Node):
         self.get_logger().info('llm_cmd ready — Ollama가 떠 있어야 한다')
 
     def on_cmd(self, msg):
-        payload = {'model': self.get_parameter('model').value,
-                   'prompt': SYSTEM + '\n명령: ' + msg.data,
-                   'format': 'json', 'stream': False}
+        text = msg.data.strip()
+        if not text:
+            return
+        payload = {
+            'model': self.get_parameter('model').value,
+            'prompt': SYSTEM + '\n명령: ' + text,
+            'format': 'json', 'stream': False,
+            'keep_alive': '30m', 'options': {'temperature': 0.0},
+        }
+        plan = {}
+        scenario = None
         try:
             res = requests.post(OLLAMA_URL, json=payload, timeout=30)
-            plan = json.loads(res.json()['response'])
-        except Exception as e:
-            self.get_logger().warn(f'LLM 실패: {e}')
-            return
-        if not isinstance(plan, dict):
-            return
-
-        scenario = plan.get('scenario')
-
-        if not isinstance(scenario, str) or scenario not in ALLOWED:
-            self.get_logger().warn(
-                f'Invalid scenario: {plan}')
+            res.raise_for_status()
+            parsed = json.loads(res.json()['response'])
+            if isinstance(parsed, dict):
+                plan = parsed
+                scenario = normalize_scenario(plan.get('scenario'))
+        except Exception as exc:
+            self.get_logger().warn(f'LLM failed: {exc}')
+        if scenario is None and fallback_room1(text):
+            scenario = 'room1'
+        if scenario not in ALLOWED:
+            self.get_logger().warn(f'Invalid scenario: {text}')
             return
 
         if scenario == 'room2':

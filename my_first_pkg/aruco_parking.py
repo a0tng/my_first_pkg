@@ -106,6 +106,9 @@ class ArUcoParking(Node):
 
         self.mode = 'idle'
         self._s1_park = False
+        self._s1_marker_stamp = None
+        self._s1_odom_stamp = None
+        self._s1_odom_seen = None
         self._s1_pre_decided = False
         self._s1_pre = None
         self._s1_visual = None
@@ -177,6 +180,35 @@ class ArUcoParking(Node):
 
     # ---------------- TF ----------------
 
+    def s1_parking_clock(self):
+        return self._s1_park and self.mode in ('search', 'park')
+
+    def s1_marker_advanced(self, stamp):
+        if stamp <= 0:
+            return False
+        if self._s1_marker_stamp is None:
+            self._s1_marker_stamp = stamp
+            return False  # no cached TF may satisfy a new selection
+        if stamp <= self._s1_marker_stamp:
+            return False
+        self._s1_marker_stamp = stamp
+        return True
+
+    def s1_odom_fresh(self, stamp, limit):
+        ns = Time.from_msg(stamp).nanoseconds
+        now = time.monotonic()
+        if ns <= 0:
+            return False
+        if self._s1_odom_stamp is None:
+            self._s1_odom_stamp = ns
+            return False  # require a second, advancing observation before motion
+        if ns < self._s1_odom_stamp:
+            return False
+        if ns > self._s1_odom_stamp:
+            self._s1_odom_stamp = ns
+            self._s1_odom_seen = now
+        return self._s1_odom_seen is not None and now-self._s1_odom_seen <= limit
+
     def fresh(self, stamp, limit=1.0):
 
         age = (
@@ -204,10 +236,13 @@ class ArUcoParking(Node):
 
     def scan_callback(self, msg):
         if (msg.header.frame_id.lstrip('/') != 'base_scan'
-                or not self.fresh(msg.header.stamp)):
+                or (not self.s1_parking_clock() and not self.fresh(msg.header.stamp))):
             self.scan = None
             return
         ns = Time.from_msg(msg.header.stamp).nanoseconds
+        if ns <= 0:
+            self.scan = None
+            return
         if self.scan_stamp is not None and ns <= Time.from_msg(self.scan_stamp).nanoseconds:
             return  # duplicates/out-of-order packets never replace newer observations
         rmin, rmax = float(msg.range_min), float(msg.range_max)
@@ -435,7 +470,7 @@ class ArUcoParking(Node):
             self.scan is None
             or self.scan_stamp is None
             or time.monotonic() - self.scan_received > 0.7
-            or not self.fresh(self.scan_stamp)
+            or (not self.s1_parking_clock() and not self.fresh(self.scan_stamp))
         ):
             self.stop()
             self.get_logger().warn(
@@ -559,6 +594,15 @@ class ArUcoParking(Node):
         self._s1_pre_decided = False
         self._s1_pre = self._s1_visual = None
         self.target = msg.data
+        self._s1_marker_stamp = None
+        self._s1_odom_stamp = None
+        self._s1_odom_seen = None
+        if self._s1_park:
+            try:
+                old = self.tf.lookup_transform('odom', f'ar_marker_{self.target}', Time())
+                self._s1_marker_stamp = Time.from_msg(old.header.stamp).nanoseconds
+            except TransformException:
+                pass
         self.search_origin_yaw = None
         self.search_leg = 0
         self.search_dwell_until = None
@@ -686,8 +730,8 @@ class ArUcoParking(Node):
             ).nanoseconds
 
             if (
-                self.fresh(raw.header.stamp)
-                and stamp >= self.selected_stamp
+                (self.s1_marker_advanced(stamp) if self._s1_park else
+                 (self.fresh(raw.header.stamp) and stamp >= self.selected_stamp))
                 and (
                     self.locked is None
                     or stamp > self.locked[2]
@@ -732,7 +776,7 @@ class ArUcoParking(Node):
                     if np.linalg.norm(p - old_p) <= 0.04:
 
                         if self._s1_park:
-                            self._s1_visual = (p.copy(), raw.header.stamp)
+                            self._s1_visual = (p.copy(), now)
                         p = 0.7 * old_p + 0.3 * p
 
                         self.locked = (
@@ -978,8 +1022,8 @@ class ArUcoParking(Node):
         # Do not turn toward a center bearing that conflicts with the normal goal.
         if self._s1_visual is None:
             return None
-        raw, stamp = self._s1_visual
-        if not self.fresh(stamp, 0.5):
+        raw, seen = self._s1_visual
+        if not 0.0 <= time.monotonic()-seen <= 0.5:
             return None
         lateral = abs(float(np.dot(b[:2]-p[:2], [-n[1], n[0]])))
         if lateral > 0.035:
@@ -1103,7 +1147,11 @@ class ArUcoParking(Node):
 
             age_limit = (0.5 if self.mode == 'search' and
                          self.search_origin_yaw is not None else 1.0)
-            if not self.fresh(base.header.stamp, age_limit):
+            if self._s1_park and self.mode != 'motion':
+                base_fresh = self.s1_odom_fresh(base.header.stamp, age_limit)
+            else:
+                base_fresh = self.fresh(base.header.stamp, age_limit)
+            if not base_fresh:
                 raise ValueError('Odometry stale')
 
             locked = self.update_lock(base)

@@ -260,6 +260,27 @@ class Core(Node):
 
         return False
 
+    def set_initial_pose_s1(self):
+        # Final: initial-pose service acknowledgement, short settling delay,
+        # then Nav2 availability. No cross-machine timestamp gate on AMCL.
+        try:
+            if not self.initial_pose_client.wait_for_service(timeout_sec=10.0):
+                raise RuntimeError('Initial pose service unavailable')
+            if not self.initialized:
+                response = self.wait_future(
+                    self.initial_pose_client.call_async(Trigger.Request()), 15.0)
+                if not response.success:
+                    raise RuntimeError('Initial pose service rejected')
+                time.sleep(1.0)
+            if not rclpy.ok() or not self.nav_client.wait_for_server(timeout_sec=10.0):
+                raise RuntimeError('Navigation action server unavailable')
+            self.initialized = True
+            self.get_logger().info('S1 initial pose acknowledged; Nav2 action ready')
+            return True
+        except Exception as exc:
+            self.get_logger().error(str(exc))
+            return False
+
     def set_initial_pose(self):
 
         try:
@@ -406,9 +427,10 @@ class Core(Node):
         ).nanoseconds
 
 
-    def list_to_pose_stamped(self, pose_list: list) -> PoseStamped:
+    def list_to_pose_stamped(self, pose_list: list, latest_tf=False) -> PoseStamped:
         pose_msg = PoseStamped()
-        pose_msg.header.stamp = self.get_clock().now().to_msg()
+        if not latest_tf:
+            pose_msg.header.stamp = self.get_clock().now().to_msg()
         pose_msg.header.frame_id = 'map'
         pose_msg.pose.position.x = pose_list[0]
         pose_msg.pose.position.y = pose_list[1]
@@ -710,6 +732,27 @@ class Core(Node):
 
         return self.parking_result
 
+    def get_locked_object_s1(self, marker_id):
+        # Require a genuinely advancing TF after this request, not a comparison
+        # with the OMEN wall clock. Never re-stamp an old coordinate.
+        previous = None
+        frame = f'locked_object_{marker_id}'
+        deadline = time.monotonic() + 2.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            try:
+                tf = self.tf_buffer.lookup_transform('base_footprint', frame, Time())
+                ns = Time.from_msg(tf.header.stamp).nanoseconds
+                point = tf.transform.translation
+                if ns > 0 and all(math.isfinite(v) for v in (point.x, point.y, point.z)):
+                    if previous is not None and ns > previous:
+                        return point
+                    if previous is None:
+                        previous = ns
+            except TransformException:
+                pass
+            time.sleep(0.05)
+        return None
+
     def get_locked_object(self, marker_id):
 
         since = self.get_clock().now().nanoseconds
@@ -795,10 +838,10 @@ class Core(Node):
         bt = Path(get_package_share_directory('my_first_pkg')) / 'pkg_tools/param/navigate_h_corridor.xml'
         if not bt.is_file() or not client.wait_for_server(timeout_sec=3.0):
             self.get_logger().warn('H corridor action/BT unavailable; try final C once')
-            return self.navigate_step(end_pose, 'C')
+            return self.navigate_step(end_pose, 'C', latest_tf=True)
         waypoints = ((-0.135, 0.45), (-0.135, -0.45))
         goal = NavigateThroughPoses.Goal()
-        goal.poses = [self.list_to_pose_stamped(p) for p in (
+        goal.poses = [self.list_to_pose_stamped(p, latest_tf=True) for p in (
             [-0.135, 0.45, 0.0, 0.0, 0.0, 0.0, 1.0],
             [-0.135, -0.45, 0.0, 0.0, 0.0, 0.0, 1.0], end_pose)]
         goal.behavior_tree = str(bt)
@@ -829,21 +872,27 @@ class Core(Node):
         self.get_logger().info(f'H corridor closest feedback distances: {stats["dist"]}; remaining={stats["remaining"]}')
         if not ok:
             self.get_logger().warn('H corridor failed; try final C once')
-            return self.navigate_step(end_pose, 'C')
+            return self.navigate_step(end_pose, 'C', latest_tf=True)
         if any(d > 0.12 for d in stats['dist']) or stats['remaining'] != 1:
             self.get_logger().warn('C action succeeded but waypoint feedback evidence incomplete; no repeat navigation')
         return True
 
-    def navigate_step(self, pose_list, name):
-
-        self.get_logger().info(
-            f'Sending navigation goal to {name}'
-        )
-
-        goal = NavigateToPose.Goal()
-        goal.pose = self.list_to_pose_stamped(pose_list)
-
-        return self.navigate_action(self.nav_client, goal, name)
+    def navigate_step(self, pose_list, name, max_attempts=1, latest_tf=False):
+        if latest_tf and not self.nav_client.wait_for_server(timeout_sec=10.0):
+            return False
+        for attempt in range(1, max_attempts+1):
+            if not rclpy.ok():
+                return False
+            self.get_logger().info(f'Sending navigation goal to {name} ({attempt}/{max_attempts})')
+            goal = NavigateToPose.Goal()
+            goal.pose = self.list_to_pose_stamped(pose_list, latest_tf=latest_tf)
+            # navigate_action raises on unknown acceptance or termination.
+            # Never catch that here; only a known terminal failure can be retried.
+            if self.navigate_action(self.nav_client, goal, name):
+                return True
+            if attempt < max_attempts:
+                time.sleep(1.0)
+        return False
 
     def navigate_action(self, client, goal, name, feedback_callback=None):
         future = (client.send_goal_async(goal, feedback_callback=feedback_callback)
@@ -955,7 +1004,7 @@ class Core(Node):
             pass
 
     def manipulate_s1(self, command, object_name, marker_id):
-        point = self.get_locked_object(marker_id)
+        point = self.get_locked_object_s1(marker_id)
         if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
             self.get_logger().warn(f'{command}: fresh object coordinate unavailable')
             return False
@@ -1007,8 +1056,15 @@ class Core(Node):
         raise RuntimeError('Scenario 1 arm progress/termination unknown; base inhibited')
 
     def s1_approach(self, area, marker, command, object_name, record):
+        deadline = time.monotonic() + 5.0
+        while rclpy.ok() and self.s1_command_pub.get_subscription_count() < 1:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{area}: arm server unavailable; approach inhibited')
+            time.sleep(0.1)
+        if not rclpy.ok():
+            raise RuntimeError('ROS shutdown before approach')
         record(f'{area} Parking', self.park(marker, scenario1=True))
-        point = self.get_locked_object(marker)
+        point = self.get_locked_object_s1(marker)
         if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
             self.stop_parking()
             if not self.wait_forward_stationary():
@@ -1037,20 +1093,10 @@ class Core(Node):
             except Exception as exc:
                 record('ArUco detector', False)
                 self.get_logger().warn(str(exc))
-        if not self.set_initial_pose():
+        if not self.set_initial_pose_s1():
             self.scenario_running = False
             return
-        # Check the new arm interface before leaving the initial position.
-        deadline = time.monotonic() + 5.0
-        while rclpy.ok() and self.s1_command_pub.get_subscription_count() < 1:
-            if time.monotonic() >= deadline:
-                self.get_logger().error('Scenario 1 arm server not ready; no navigation started')
-                self.scenario_running = False
-                return
-            time.sleep(0.1)
-        if not rclpy.ok():
-            return
-        a_reached = record('Navigation A', self.navigate_step(a_pose, 'A'))
+        a_reached = record('Navigation A', self.navigate_step(a_pose, 'A', max_attempts=3, latest_tf=True))
         if a_reached:
             detector(True)
             self.s1_approach('A', marker, 'pick_physical', object_name, record)
@@ -1058,7 +1104,7 @@ class Core(Node):
             detector(False)
             record('Backup', self.nav2_backup_from_a())
         c_reached = record('Navigation C', self.navigate_c_via_corridor(c_pose) if a_reached
-                           else self.navigate_step(c_pose, 'C'))
+                           else self.navigate_step(c_pose, 'C', latest_tf=True))
         if c_reached:
             detector(True)
             self.s1_approach('C', goal_marker, 'place_physical', object_name, record)
