@@ -263,7 +263,7 @@ class Core(Node):
 
         return False
 
-     def set_initial_pose_s1(self):
+    def set_initial_pose_s1(self):
         try:
             if not self.initialized:
                 if not self.wait_active(
