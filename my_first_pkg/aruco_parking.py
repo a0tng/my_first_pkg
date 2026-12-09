@@ -111,6 +111,7 @@ class ArUcoParking(Node):
         self._s1_odom_stamp = None
         self._s1_odom_seen = None
         self._s1_pre_decided = False
+        self._s1_center_aligned = False
         self._s1_pre = None
         self._s1_visual = None
         self.target = None
@@ -689,6 +690,7 @@ class ArUcoParking(Node):
 
         self._s1_park = scenario1 and msg.data != 200
         self._s1_pre_decided = False
+        self._s1_center_aligned = False
         self._s1_pre = self._s1_visual = None
         self.target = msg.data
         self._s1_marker_stamp = None
@@ -1122,26 +1124,44 @@ class ArUcoParking(Node):
             return None
         return pre.copy()
 
-    def s1_visual_heading(self, heading, p, n, b, rot):
-        # Only assist the law of the existing target-point controller.
-        # Do not turn toward a center bearing that conflicts with the normal goal.
-        if self._s1_visual is None:
-            return None
-        raw, seen = self._s1_visual
-        if not 0.0 <= time.monotonic()-seen <= 0.5:
-            return None
-        lateral = abs(float(np.dot(b[:2]-p[:2], [-n[1], n[0]])))
-        if lateral > 0.035:
-            return None
-        center = rot.inv().apply([raw[0]-b[0], raw[1]-b[1], 0.0])
-        if center[0] <= 0.0:
-            return None
-        bearing = math.atan2(center[1], center[0])
-        delta = math.atan2(math.sin(bearing-heading), math.cos(bearing-heading))
-        if abs(delta) > 0.10 or heading*bearing < 0.0:
-            return None
-        # 30% visual correction; no new alignment state or extra rotation at goal.
-        return heading + 0.3 * delta
+    def s1_final_visual_parking(self, p, b, rot, now):
+        fresh = (self._s1_visual is not None
+                 and 0.0 <= now - self._s1_visual[1] <= 1.0)
+        marker = self._s1_visual[0] if fresh else p
+        rel = rot.inv().apply([marker[0]-b[0], marker[1]-b[1], 0.0])
+        mx, my = float(rel[0]), float(rel[1])
+        if not (math.isfinite(mx) and math.isfinite(my)) or mx <= 0.0:
+            self.finish(False, 'Parking marker invalid or behind')
+            return
+        angle_err = math.atan2(my, mx)
+
+        # Final: one center-alignment stage, never restart it.
+        if not self._s1_center_aligned:
+            if abs(angle_err) <= 0.06:
+                self.stop()
+                self._s1_center_aligned = True
+                self.get_logger().info('S1 aligned to marker; visual parking')
+                return
+            v = 0.0
+            w = float(np.clip(1.4 * angle_err, -0.45, 0.45))
+        elif mx <= self.PARKING_DISTANCE:
+            # Final's small in-place center correction, not a backup/retry.
+            if fresh and abs(my) > 0.012:
+                v = 0.0
+                w = float(np.clip(1.4 * angle_err, -0.35, 0.35))
+            else:
+                self.finish(True, f'Parking completed: x={mx:.3f}m, y={my:+.3f}m')
+                return
+        else:
+            w = float(np.clip(1.4 * angle_err, -0.40, 0.40))
+            if abs(angle_err) > 0.10:
+                v = 0.0
+            else:
+                rem = max(0.0, mx - self.PARKING_DISTANCE)
+                v = float(np.clip(0.55 * rem, 0.04, 0.09))
+                v *= max(0.0, math.cos(angle_err))
+        if not self.safe_publish(v, w):
+            self.finish(False, 'Parking blocked')
 
     def tick_s1_forward(self, now):
         odom = self._s1_encoder
@@ -1384,6 +1404,10 @@ class ArUcoParking(Node):
                     goal = pre
                     pre_active = True
 
+        if self._s1_park and not pre_active:
+            self.s1_final_visual_parking(p, b, rot, now)
+            return
+
         rel = rot.inv().apply([
             goal[0] - b[0],
             goal[1] - b[1],
@@ -1440,15 +1464,6 @@ class ArUcoParking(Node):
 
             if abs(heading) > 0.5:
                 v = 0.0
-
-            if self._s1_park and not pre_active:
-                visual = self.s1_visual_heading(heading, p, n, b, rot)
-                if visual is not None:
-                    w = float(np.clip(1.4 * visual, -0.40, 0.40))
-                    # Keep normal-target distance law; visual aid cannot increase speed.
-                    v = min(v, 0.09, max(0.04, 0.55 * distance))
-                    if abs(visual) > 0.10 or abs(heading) > 0.10:
-                        v = 0.0
 
         if not self.safe_publish(v, w):
             self.finish(False, 'Parking blocked')
