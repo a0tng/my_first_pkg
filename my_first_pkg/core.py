@@ -9,16 +9,12 @@
 import threading
 import time
 import json
-import queue
-import uuid
 import math
 from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose, NavigateThroughPoses, BackUp
 from tf2_ros import Buffer, TransformListener, TransformException
-from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from action_msgs.msg import GoalStatus
 import rclpy
@@ -61,6 +57,13 @@ class Core(Node):
             10
         )
         self.s1_target_marker_pub = self.create_publisher(Int32, '/scenario1/target_marker_id', 10)
+        self.s1_manipulator_pub = self.create_publisher(String, '/scenario1/manipulator_control', 10)
+        self.s1_parking_event = threading.Event()
+        self.s1_manipulator_event = threading.Event()
+        self.s1_parking_result = False
+        self.s1_manipulator_result = False
+        self.create_subscription(Bool, '/scenario1/is_parking_completed', self.s1_parking_callback, 10)
+        self.create_subscription(Bool, '/scenario1/is_manipulator_completed', self.s1_manipulator_callback, 10)
         self.manipulator_pub = self.create_publisher(
             String,
             '/manipulator_control',
@@ -86,9 +89,6 @@ class Core(Node):
             10
         )
 
-        self.s1_progress_queue = queue.Queue(maxsize=64)
-        self.s1_command_pub = self.create_publisher(String, '/scenario1/manipulator_command', 10)
-        self.s1_progress_sub = self.create_subscription(String, '/scenario1/manipulator_progress', self.s1_arm_progress, 10)
         self.virtual_status = {}
         self.virtual_select_pub = self.create_publisher(
             Int32,
@@ -124,8 +124,6 @@ class Core(Node):
         self.manipulator_result = False
         self.motion_result = False
 
-        self._s1_encoder = None
-        self.create_subscription(Odometry, '/odom', self.s1_encoder_callback, qos_profile_sensor_data)
         self.nav_client = ActionClient(
             self, NavigateToPose, '/navigate_to_pose'
         )
@@ -139,7 +137,6 @@ class Core(Node):
             SetBool, '/parking_motion'
         )
 
-        self.s1_motion_client = self.create_client(SetBool, '/scenario1/parking_forward')
         self.stop_client = self.create_client(
             Trigger, '/parking_stop'
         )
@@ -566,9 +563,9 @@ class Core(Node):
         if not response.success:
             raise RuntimeError('Parking stop failed')
 
-    def timed_motion(self, forward, scenario1=False):
+    def timed_motion(self, forward):
 
-        client = self.s1_motion_client if scenario1 and forward else self.motion_client
+        client = self.motion_client
         if not client.wait_for_service(
             timeout_sec=3.0
         ):
@@ -613,51 +610,6 @@ class Core(Node):
         return self.motion_result
 
     
-    def s1_encoder_callback(self, msg):
-        stamp = Time.from_msg(msg.header.stamp).nanoseconds
-        previous = self._s1_encoder
-        if stamp <= 0 or (previous is not None and stamp <= previous[0]):
-            return
-        p = msg.pose.pose.position
-        t = msg.twist.twist
-        values = (p.x,p.y,t.linear.x,t.linear.y,t.angular.z)
-        valid = (msg.header.frame_id.lstrip('/') == 'odom'
-                 and msg.child_frame_id.lstrip('/') in ('base_link','base_footprint')
-                 and all(math.isfinite(v) for v in values))
-        self._s1_encoder = (stamp,time.monotonic(),values if valid else None)
-
-    def s1_encoder_xy(self):
-        sample = self._s1_encoder
-        if sample is not None and sample[2] is not None and 0 <= time.monotonic()-sample[1] <= 0.5:
-            return sample[2][:2]
-        return None
-
-    def wait_s1_stationary(self):
-        # Final issues a zero command. Confirm encoder stop, without TF, exact
-        # position differences, or source-clock timing comparisons.
-        self.stop_parking()
-        start = time.monotonic()
-        deadline = start+4.0
-        last = -1
-        stable_since = None
-        while rclpy.ok() and time.monotonic() < deadline:
-            sample = self._s1_encoder
-            now = time.monotonic()
-            if sample is None or sample[2] is None or now-sample[1] > 0.7:
-                stable_since = None
-            elif sample[0] > last and sample[1] > start:
-                last = sample[0]
-                _,_,vx,vy,wz = sample[2]
-                if math.hypot(vx,vy) <= 0.02 and abs(wz) <= 0.07:
-                    if stable_since is None:
-                        stable_since = sample[1]
-                    elif sample[1]-stable_since >= 0.15:
-                        return True
-                else:
-                    stable_since = None
-            time.sleep(0.05)
-        return False
-
     def wait_forward_stationary(self):
         # Ensure the base has actually stopped before starting the arm.
         # Three distinct fresh TF observations, two stationary intervals.
@@ -694,17 +646,17 @@ class Core(Node):
             time.sleep(0.10)
         return False
 
-    def safe_forward(self, scenario1=False):
+    def safe_forward(self):
 
-        before = self.s1_encoder_xy() if scenario1 else self.get_base_xy()
+        before = self.get_base_xy()
 
-        ok = self.timed_motion(True, scenario1=scenario1)
-        stopped = self.wait_s1_stationary() if scenario1 else self.wait_forward_stationary()
+        ok = self.timed_motion(True)
+        stopped = self.wait_forward_stationary()
         if not stopped:
             self.stop_parking()
             raise RuntimeError('Forward termination not physically confirmed; arm inhibited')
 
-        after = self.s1_encoder_xy() if scenario1 else self.get_base_xy()
+        after = self.get_base_xy()
 
         if before is not None and after is not None:
 
@@ -716,7 +668,7 @@ class Core(Node):
             self.get_logger().info(
                 f'Forward displacement: '
                 f'{distance * 100:.1f} cm '
-                f'(nominal: {7.0 if scenario1 else 5.0:.1f} cm)'
+                f'(nominal: {5.0:.1f} cm)'
             )
 
         else:
@@ -770,25 +722,14 @@ class Core(Node):
         except TransformException:
             return None
     
-    def park(self, marker_id, scenario1=False):
+    def park(self, marker_id):
 
         self.parking_result = False
         self.parking_event.clear()
         self.parking_in_progress = True
 
-        if scenario1:
-            frame = f'locked_object_{marker_id}'
-            self._s1_lock_baseline = (marker_id, 0)
-            try:
-                old = self.tf_buffer.lookup_transform('odom', frame, Time())
-                self._s1_lock_baseline = (marker_id, Time.from_msg(old.header.stamp).nanoseconds)
-            except TransformException:
-                pass
-        publisher = self.s1_target_marker_pub if scenario1 else self.target_marker_pub
-        publisher.publish(Int32(data=marker_id))
-
-        # Final S1 Parking timeout; scenario 2 retains its original timeout.
-        timeout = 90.0 if scenario1 else 32.0
+        self.target_marker_pub.publish(Int32(data=marker_id))
+        timeout = 32.0
         if not self.parking_event.wait(timeout=timeout):
 
             self.stop_parking()
@@ -803,25 +744,6 @@ class Core(Node):
         self.parking_in_progress = False
 
         return self.parking_result
-
-    def get_locked_object_s1(self, marker_id):
-        frame = f'locked_object_{marker_id}'
-        selected, baseline = getattr(self, '_s1_lock_baseline', (None, 0))
-        if selected != marker_id:
-            return None
-        deadline = time.monotonic() + 2.0
-        while rclpy.ok() and time.monotonic() < deadline:
-            try:
-                locked = self.tf_buffer.lookup_transform('odom', frame, Time())
-                if Time.from_msg(locked.header.stamp).nanoseconds > baseline:
-                    tf = self.tf_buffer.lookup_transform('base_footprint', frame, Time())
-                    point = tf.transform.translation
-                    if all(math.isfinite(v) for v in (point.x, point.y, point.z)):
-                        return point
-            except TransformException:
-                pass
-            time.sleep(0.05)
-        return None
 
     def get_locked_object(self, marker_id):
 
@@ -1060,74 +982,29 @@ class Core(Node):
 
         return self.manipulator_result
     
-    def s1_arm_progress(self, msg):
-        try:
-            data = json.loads(msg.data)
-            if isinstance(data, dict):
-                # Queue is thread-safe: ROS callbacks and scenario worker are separate.
-                # A small queue bounds memory, and dropping a message can only fail closed.
-                try:
-                    self.s1_progress_queue.put_nowait(data)
-                except queue.Full:
-                    pass
-        except (ValueError, TypeError):
-            pass
+    def s1_parking_callback(self, msg: Bool):
+        self.s1_parking_result = msg.data
+        self.s1_parking_event.set()
 
-    def manipulate_s1(self, command, object_name, marker_id):
-        # Final sequence: command once, wait for actual terminal completion.
-        # Preserve request ID to prevent mixing a previous motion's result.
-        point = self.get_locked_object_s1(marker_id)
-        if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
-            self.get_logger().warn(f'{command}: object coordinate unavailable')
-            return False
-        deadline = time.monotonic()+5.0
-        while rclpy.ok() and self.s1_command_pub.get_subscription_count()<1:
-            if time.monotonic() >= deadline:
-                self.get_logger().warn('S1 arm server unavailable; no command sent')
-                return False
-            time.sleep(0.1)
-        if not rclpy.ok():
-            raise RuntimeError('ROS shutdown before arm command')
-        while True:
-            try:
-                self.s1_progress_queue.get_nowait()
-            except queue.Empty:
-                break
-        rid = uuid.uuid4().hex
-        self.s1_command_pub.publish(String(data=json.dumps(dict(
-            id=rid, op=command, object=object_name,
-            xyz=[point.x,point.y,point.z], issued_ns=self.get_clock().now().nanoseconds))))
-        deadline = time.monotonic()+180.0
-        while rclpy.ok() and time.monotonic()<deadline:
-            try:
-                data = self.s1_progress_queue.get(timeout=0.25)
-            except queue.Empty:
-                continue
-            if data.get('id') != rid:
-                continue
-            phase, label = data.get('phase'), data.get('label','')
-            self.get_logger().info(f'[S1 arm] {phase}: {label}')
-            if phase == 'done':
-                return True
-            if phase == 'safe_failed':
-                return False
-            if phase == 'fatal':
-                raise RuntimeError(f'S1 arm execution unsafe/unknown: {label}')
-            # Informational progress only: no per-stage timeout or budget gate.
-        raise RuntimeError('S1 arm termination unknown; base inhibited')
+    def s1_manipulator_callback(self, msg: Bool):
+        self.s1_manipulator_result = msg.data
+        self.s1_manipulator_event.set()
 
     def s1_approach(self, area, marker, command, object_name, record):
-        if not rclpy.ok():
-            raise RuntimeError('ROS shutdown before approach')
-        parked = record(f'{area} Parking', self.park(marker, scenario1=True))
-        if not parked and self.get_locked_object_s1(marker) is None:
-            if not self.wait_s1_stationary():
+        self.s1_parking_event.clear()
+        self.s1_target_marker_pub.publish(Int32(data=marker))
+        if not self.s1_parking_event.wait(timeout=90.0):
+            self.s1_target_marker_pub.publish(Int32(data=-1))
+            raise RuntimeError(f'{area}: Parking completion unknown; stop requested')
+        if not record(f'{area} Parking+Forward', self.s1_parking_result):
+            if not self.wait_forward_stationary():
                 raise RuntimeError(f'{area}: base termination unknown')
-            record(f'{area} Forward/arm: no valid target', False)
             return
-        # A failed Forward is a normal stage failure after confirmed stop.
-        record(f'{area} Forward', self.safe_forward(scenario1=True))
-        record(f'{area} {command}', self.manipulate_s1(command, object_name, marker))
+        self.s1_manipulator_event.clear()
+        self.s1_manipulator_pub.publish(String(data=f'{command}:{object_name}'))
+        if not self.s1_manipulator_event.wait(timeout=180.0):
+            raise RuntimeError(f'{area}: Manipulator termination unknown; base inhibited')
+        record(f'{area} {command}', self.s1_manipulator_result)
 
     def run_scenario1(self):
         self.scenario_running = True
@@ -1147,22 +1024,23 @@ class Core(Node):
             except Exception as exc:
                 record('ArUco detector', False)
                 self.get_logger().warn(str(exc))
+        self.initialized = False
         if not self.set_initial_pose_s1():
             self.scenario_running = False
             return
         a_reached = record('Navigation A', self.navigate_step(a_pose, 'A', max_attempts=3, latest_tf=True))
         if a_reached:
             detector(True)
-            self.s1_approach('A', marker, 'pick_physical', object_name, record)
+            self.s1_approach('A', marker, 'pick_target', object_name, record)
             # A known planning failure permits backup; unknown execution raises earlier.
             detector(False)
             record('Backup', self.nav2_backup_from_a())
         c_reached = record('Navigation C', self.navigate_step(c_pose, 'C', latest_tf=True))
         if c_reached:
             detector(True)
-            self.s1_approach('C', goal_marker, 'place_physical', object_name, record)
+            self.s1_approach('C', goal_marker, 'place_target', object_name, record)
             detector(False)
-        self.target_marker_pub.publish(Int32(data=-1))
+        self.s1_target_marker_pub.publish(Int32(data=-1))
         if failures:
             self.get_logger().warn(f'Scenario finished with failures: {failures}')
         else:

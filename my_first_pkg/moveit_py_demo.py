@@ -1,5 +1,4 @@
 import argparse
-import json
 import copy
 import math
 import os
@@ -9,7 +8,7 @@ import time
 import rclpy
 from rclpy.logging import get_logger
 from rclpy.node import Node
-from std_msgs.msg import String, Bool
+from std_msgs.msg import String, Bool, Int32
 from moveit.planning import MoveItPy
 from moveit.core.robot_state import RobotState
 from geometry_msgs.msg import PoseStamped, Pose
@@ -49,8 +48,6 @@ def fmt(q):
 def log_joints(robot, label):
     LOG.info(f'  [{label}] 현재 arm = {fmt(current(robot))}, gripper = {fmt(current(robot, "gripper"))}')
 
-_S1_PROGRESS = None  # active only inside scenario1_control
-
 def definitely_outside_reach(x, y, z):
     if not all(math.isfinite(v) for v in (x, y, z)):
         return True
@@ -61,7 +58,7 @@ def definitely_outside_reach(x, y, z):
 class PlanningFailed(RuntimeError):
     pass
 
-def _legacy_plan_exec(robot, comp, label, execute=True, attempts=1):
+def plan_exec(robot, comp, label, execute=True, attempts=1):
     """계획 → (선택) 실행. 성공하면 계획 결과, 실패하면 None."""
     t0 = time.time()
     res = None
@@ -77,43 +74,6 @@ def _legacy_plan_exec(robot, comp, label, execute=True, attempts=1):
              f'exec={ex if execute else "(계획만)"}')
     if not ok:
         raise PlanningFailed(f'[{label}] 계획 실패')
-    if execute and ex != 'SUCCEEDED':
-        raise RuntimeError(f'[{label}] 실행 실패: {ex}')
-    return res
-
-def plan_exec(robot, comp, label, execute=True, attempts=1):
-    """Original plan/execution policy; report bounded phases for scenario 1 only."""
-    if _S1_PROGRESS is None:
-        return _legacy_plan_exec(robot, comp, label, execute, attempts)
-    t0 = time.monotonic()
-    res = None
-    for k in range(attempts):
-        if _S1_PROGRESS is not None:
-            _S1_PROGRESS('planning', f'{label} {k+1}/{attempts}', 8.0)
-        res = comp.plan()
-        if res:
-            break
-    ok = bool(res)
-    t_plan = time.monotonic() - t0
-    if not ok:
-        raise PlanningFailed(f'[{label}] 계획 실패')
-    pts = res.trajectory.get_robot_trajectory_msg().joint_trajectory.points
-    n = len(pts)
-    ex = None
-    if execute:
-        if _S1_PROGRESS is not None:
-            # MoveIt configured execution scaling 1.2 and goal margin .5 s.
-            if pts:
-                stamp = pts[-1].time_from_start
-                duration = stamp.sec + stamp.nanosec * 1e-9
-                if not math.isfinite(duration) or duration < 0.0:
-                    raise PlanningFailed('Invalid trajectory duration; not executed')
-                budget = max(8.0, 1.2 * duration + 0.5 + 5.0)
-            else:
-                budget = 20.0  # e.g. non-joint-trajectory representation; still bounded
-            _S1_PROGRESS('executing', label, budget)
-        ex = robot.execute(comp.planning_group_name, res.trajectory, blocking=True).status
-    LOG.info(f'[{label}] plan=OK (try {k+1}/{attempts}, plan {t_plan:.2f}s, {n} pts) exec={ex if execute else "(계획만)"}')
     if execute and ex != 'SUCCEEDED':
         raise RuntimeError(f'[{label}] 실행 실패: {ex}')
     return res
@@ -390,6 +350,98 @@ def approach1_obstacle(ctx):
 
 STEPS = {'1': home, '2': gripper_open, '3': approach1_position, '4': gripper_close, '5': home, '6': approach2_position, '7': gripper_open, '8': home}
 
+def final_s1_build_position_constraints(x, y, z, radius=0.008, with_joint4=True):
+    c = Constraints()
+    pc = PositionConstraint()
+    pc.header.frame_id = FRAME
+    pc.link_name = EE
+    pc.constraint_region.primitives.append(
+        SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[radius])
+    )
+    pp = Pose()
+    pp.position.x = x
+    pp.position.y = y
+    pp.position.z = z
+    pp.orientation.w = 1.0
+    pc.constraint_region.primitive_poses.append(pp)
+    pc.weight = 1.0
+    c.position_constraints.append(pc)
+
+    if with_joint4:
+        jc = JointConstraint()
+        jc.joint_name = 'joint4'
+        jc.position = math.radians(-22)
+        jc.tolerance_above = math.radians(12)
+        jc.tolerance_below = math.radians(12)
+        jc.weight = 1.0
+        c.joint_constraints.append(jc)
+    return c
+
+
+def final_s1_plan_position_with_fallback(robot, arm, label, x, y, z):
+    """1차로 joint4 제약을 두고 계획하고, 작업 반경 끝단에서 실패하면 joint4 제약을 풀어 재시도한다."""
+    LOG.info(f'  [{label}] goal = ({x:.3f}, {y:.3f}, {z:.3f})')
+    try:
+        c = final_s1_build_position_constraints(x, y, z, radius=0.008, with_joint4=True)
+        arm.set_start_state_to_current_state()
+        arm.set_goal_state(motion_plan_constraints=[c])
+        plan_exec(robot, arm, f'{label} (joint4 constrained)', attempts=2)
+    except PlanningFailed:
+        LOG.warn(f'  [{label}] joint4 제약 계획 실패 -> 손목 제약 해제 후 재시도')
+        c = final_s1_build_position_constraints(x, y, z, radius=0.010, with_joint4=False)
+        arm.set_start_state_to_current_state()
+        arm.set_goal_state(motion_plan_constraints=[c])
+        plan_exec(robot, arm, f'{label} (position-only fallback)', attempts=3)
+
+
+def final_s1_home(ctx):
+    robot, arm = ctx['robot'], ctx['arm']
+    arm.set_start_state_to_current_state()
+    arm.set_goal_state(robot_state=ctx['home_state'])
+    plan_exec(robot, arm, 'home', attempts=2)
+    log_joints(robot, 'home')
+
+
+def final_s1_approach1_position(ctx):
+    """Pick 위치 목표 역기구학 (실패 시 joint4 제약 자동 해제)."""
+    robot, arm = ctx['robot'], ctx['arm']
+    target = ctx.get('target_position')
+    if target is None:
+        raise RuntimeError('ArUco target position not received')
+
+    x = target.point.x + ctx.get('pick_x_offset', 0.07)
+    y = target.point.y
+    z = target.point.z + ctx.get('pick_z_offset', 0.15)
+    final_s1_plan_position_with_fallback(robot, arm, 'approach1', x, y, z)
+
+    q = current(robot)
+    LOG.info(f'  손목 각 j2+j3+j4 = {q[1] + q[2] + q[3]:+.3f} rad')
+    log_joints(robot, 'approach1 position')
+
+
+def final_s1_approach2_position(ctx):
+    """Place 위치 목표 역기구학 (실패 시 joint4 제약 자동 해제)."""
+    robot, arm = ctx['robot'], ctx['arm']
+    target = ctx.get('target_position')
+    if target is None:
+        raise RuntimeError('ArUco target position not received')
+
+    x = target.point.x + ctx.get('place_x_offset', 0.07)
+    y = target.point.y
+    z = target.point.z + ctx.get('place_z_offset', 0.18)
+    final_s1_plan_position_with_fallback(robot, arm, 'approach2', x, y, z)
+
+    q = current(robot)
+    LOG.info(f'  손목 각 j2+j3+j4 = {q[1] + q[2] + q[3]:+.3f} rad')
+    log_joints(robot, 'approach2 position')
+
+
+S1_STEPS = {
+    '1': final_s1_home, '2': gripper_open, '3': final_s1_approach1_position,
+    '4': gripper_close, '5': final_s1_home, '6': final_s1_approach2_position,
+    '7': gripper_open, '8': final_s1_home,
+}
+
 class ManipulatorControl(Node):
 
     def __init__(self, ctx):
@@ -407,8 +459,21 @@ class ManipulatorControl(Node):
             '/is_manipulator_completed',
             10
         )
-        self.s1_pub = self.create_publisher(String, '/scenario1/manipulator_progress', 10)
-        self.s1_sub = self.create_subscription(String, '/scenario1/manipulator_command', self.scenario1_control, 10)
+        self.s1_ctx = dict(ctx)
+        self.declare_parameter('extra_distance', 0.07)
+        self.declare_parameter('pick_x_offset', 0.07)
+        self.declare_parameter('pick_z_offset', 0.15)
+        self.declare_parameter('place_x_offset', 0.07)
+        self.declare_parameter('place_z_offset', 0.18)
+        self.default_extra_distance = float(self.get_parameter('extra_distance').value)
+        for key in ('pick_x_offset', 'pick_z_offset', 'place_x_offset', 'place_z_offset'):
+            self.s1_ctx[key] = float(self.get_parameter(key).value)
+        self.s1_offset_applied = False
+        self.s1_marker_position = None
+        self.s1_pub = self.create_publisher(Bool, '/scenario1/is_manipulator_completed', 10)
+        self.s1_sub = self.create_subscription(String, '/scenario1/manipulator_control', self.scenario1_control, 10)
+        self.s1_marker_sub = self.create_subscription(PointStamped, '/scenario1/aruco/target_position', self.s1_marker_callback, 10)
+        self.s1_select_sub = self.create_subscription(Int32, '/scenario1/target_marker_id', self.s1_select_callback, 10)
         self.get_logger().info('Manipulator ready.')
 
         self.marker_position = None
@@ -556,67 +621,103 @@ class ManipulatorControl(Node):
             # 다음 차체 이동을 허용하지 않는다.
 
     
-    def scenario1_control(self, msg):
-        """Dedicated correlated command, leaving the old Bool interface intact."""
-        global _S1_PROGRESS
+    def s1_marker_callback(self, msg):
         try:
-            request = json.loads(msg.data)
-            rid = request['id']
-            if not isinstance(rid, str) or len(rid) != 32:
-                return
-        except (TypeError, ValueError, KeyError):
+            if msg.header.frame_id == FRAME:
+                target = copy.deepcopy(msg)
+            else:
+                target = self.tf_buffer.transform(
+                    msg,
+                    FRAME,
+                    timeout=Duration(seconds=1.0)
+                )
+            self.s1_marker_position = target
+            self.s1_ctx['target_position'] = target
+            self.s1_offset_applied = False
+
+            self.get_logger().info(
+                f'ArUco target ({FRAME}): '
+                f'x={target.point.x:.3f} '
+                f'y={target.point.y:.3f} '
+                f'z={target.point.z:.3f}'
+            )
+        except Exception as e:
+            self.get_logger().warn(f'ArUco TF transform failed: {e}')
+
+    def _apply_x_offset_once(self, extra_x_moved: float):
+        """추가 전진 거리만큼 target_position.point.x를 한 번만 차감합니다."""
+        if self.s1_offset_applied:
             return
-        seq = 0
-        def report(phase, label, budget=0.0):
-            nonlocal seq
-            seq += 1
-            self.s1_pub.publish(String(data=json.dumps(dict(
-                id=rid, seq=seq, phase=phase, label=label, budget=budget))))
-        # Single-threaded callback execution is the existing server contract.
-        # Never run an expired command that was queued behind another motion.
-        try:
-            now_ns = self.get_clock().now().nanoseconds
-            age = now_ns - int(request['issued_ns'])
-            if not 0 <= age <= 5_000_000_000:
-                raise ValueError('Expired or future-dated request')
-            op = request['op']
-            if op not in ('pick_physical', 'place_physical'):
-                raise ValueError('Invalid operation')
-            x, y, z = (float(v) for v in request['xyz'])
-            if not all(math.isfinite(v) for v in (x,y,z)):
-                raise ValueError('Invalid coordinate')
-            target = PointStamped()
-            target.header.frame_id = FRAME
-            target.header.stamp = self.get_clock().now().to_msg()
-            target.point.x, target.point.y, target.point.z = x, y, z
-        except (TypeError, ValueError, KeyError, OverflowError) as exc:
-            report('fatal', str(exc))
+        target = self.s1_ctx.get('target_position')
+        if target is None:
+            raise RuntimeError('ArUco target position not received')
+        adjusted = PointStamped()
+        adjusted.header = copy.deepcopy(target.header)
+        adjusted.point.x = target.point.x - float(extra_x_moved)
+        adjusted.point.y = target.point.y
+        adjusted.point.z = target.point.z
+        self.s1_ctx['target_position'] = adjusted
+        self.s1_offset_applied = True
+        self.get_logger().info(
+            f'Adjusted target x by -{float(extra_x_moved):.3f} m -> '
+            f'x={adjusted.point.x:.3f}, y={adjusted.point.y:.3f}, z={adjusted.point.z:.3f}'
+        )
+
+    def s1_select_callback(self, msg):
+        self.s1_ctx.pop('target_position', None)
+        self.s1_marker_position = None
+        self.s1_offset_applied = False
+
+    def scenario1_control(self, msg: String):
+        parts = msg.data.split(':')
+        command = parts[0]
+        extra_x = self.default_extra_distance
+
+        if command in ('pick_target', 'place_target'):
+            object_name = parts[1] if len(parts) >= 2 and parts[1] else 'object1'
+            if len(parts) >= 3 and parts[2]:
+                try:
+                    extra_x = float(parts[2])
+                    if not math.isfinite(extra_x):
+                        raise ValueError('Invalid extra distance')
+                except ValueError as e:
+                    self.get_logger().error(str(e))
+                    self.s1_pub.publish(Bool(data=False))
+                    return
+        else:
+            self.get_logger().warn(f'Unknown command: {msg.data}')
             return
-        self.ctx['target_position'] = target
-        self.ctx['physical_target'] = True
-        self.ctx['direct_virtual_target'] = False
-        self.ctx['object_name'] = request.get('object', 'object1')
-        _S1_PROGRESS = report
-        report('accepted', op, 8.0)
+
+        self.s1_ctx['object_name'] = object_name
+        if self.s1_ctx.get('target_position') is None:
+            self.s1_pub.publish(Bool(data=False))
+            return
+        sequence = ['1', '2', '3', '4', '5'] if command == 'pick_target' else ['6', '7', '8']
+
+        result = Bool()
+
         try:
-            steps = ('1','2','3','4','5') if op == 'pick_physical' else ('6','7','8')
-            for step in steps:
-                report('step', step, 8.0)
-                STEPS[step](self.ctx)
-            report('done', op)
-        except PlanningFailed as exc:
-            self.get_logger().warn(str(exc))
+            if abs(extra_x) > 1e-6:
+                self._apply_x_offset_once(extra_x)
+            for step in sequence:
+                S1_STEPS[step](self.s1_ctx)
+            result.data = True
+        except PlanningFailed as e:
+            self.get_logger().error(str(e))
             try:
-                report('recovery', 'home', 8.0)
-                home(self.ctx)
+                final_s1_home(self.s1_ctx)
             except Exception as recovery_error:
-                report('fatal', f'Home recovery failed: {recovery_error}')
+                self.get_logger().error(f'Home recovery failed: {recovery_error}')
                 return
-            report('safe_failed', str(exc))
-        except Exception as exc:
-            report('fatal', str(exc))  # do not authorize new base motion
+            result.data = False
+        except Exception as e:
+            self.get_logger().error(str(e))
+            return
         finally:
-            _S1_PROGRESS = None
+            self.s1_ctx.pop('target_position', None)
+            self.s1_marker_position = None
+            self.s1_offset_applied = False
+        self.s1_pub.publish(result)
 
     def marker_callback(self, msg):
 

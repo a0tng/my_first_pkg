@@ -73,6 +73,10 @@ class ArUcoTracker(Node):
 
         self.final_s1_tracking = False
         self.final_prev_normals = {}
+        self.final_miss_count = 0
+        self.final_obj_points = self.obj_points.astype(np.float32)
+        self.final_R_corr = Rotation.from_euler(
+            'xyz', [-np.pi / 2.0, 0.0, -np.pi / 2.0]).as_matrix()
         if hasattr(cv2.aruco, 'DetectorParameters_create'):
             self.final_ar_param = cv2.aruco.DetectorParameters_create()
         else:
@@ -114,7 +118,6 @@ class ArUcoTracker(Node):
     def target_marker_s1_callback(self, msg: Int32):
         self.target_marker_callback(msg)
         self.final_s1_tracking = msg.data >= 0 and msg.data != 200
-        self.final_prev_normals.clear()
 
     def target_marker_callback(self, msg: Int32):
         self.final_s1_tracking = False
@@ -327,7 +330,7 @@ class ArUcoTracker(Node):
 
         if hasattr(cv2, 'solvePnPGeneric') and hasattr(cv2, 'SOLVEPNP_IPPE_SQUARE'):
             retval, rvecs, tvecs, reproj_errs = cv2.solvePnPGeneric(
-                self.obj_points,
+                self.final_obj_points,
                 img_pts,
                 self.intrinsic_mat,
                 self.distortion,
@@ -379,18 +382,18 @@ class ArUcoTracker(Node):
         corners, marker_ids, _ = cv2.aruco.detectMarkers(
             cv_gray, self.marker_dict, parameters=self.final_ar_param)
         if marker_ids is None:
-            self.miss_count += 1
-            if self.miss_count % 2 == 0:
+            self.final_miss_count += 1
+            if self.final_miss_count % 2 == 0:
                 corners, marker_ids, _ = cv2.aruco.detectMarkers(
                     self.clahe.apply(cv_gray), self.marker_dict,
                     parameters=self.final_ar_param)
         else:
-            self.miss_count = 0
+            self.final_miss_count = 0
         ids = [] if marker_ids is None else [int(mid) for mid in marker_ids.flatten()]
         self.visible_markers_pub.publish(Int32MultiArray(data=ids))
         if marker_ids is None:
             return
-        R_corr = Rotation.from_euler('xyz', [-np.pi/2, 0, -np.pi/2]).as_matrix()
+        R_corr = self.final_R_corr
         for i, marker_id in enumerate(ids):
             try:
                 rvec, tvec = self.estimate_pose_final_s1(corners[i], marker_id)
