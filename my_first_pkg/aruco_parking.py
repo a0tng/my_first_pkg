@@ -513,7 +513,55 @@ class ArUcoParking(Node):
         self._forward_last_cmd = speed
         return True
 
+    def s1_final_collision_publish(self, v, w, front_dist=None):
+        if (self.scan is None or time.monotonic() - self.scan_received > 0.7
+                or len(self.scan[0]) == 0):
+            self.stop()
+            self.get_logger().warn('LiDAR unavailable', throttle_duration_sec=1.0)
+            return False
+
+        x, y = self.scan
+        front = front_dist if front_dist is not None else 0.12
+        rear = 0.217
+        side = 0.173
+        horizon = 0.25 if abs(v) < 1e-4 else 0.40
+
+        for t in np.linspace(0.0, horizon, 5):
+            theta = w * t
+            if abs(w) > 1e-6:
+                dx = (v / w) * math.sin(theta)
+                dy = (v / w) * (1.0 - math.cos(theta))
+            else:
+                dx = v * t
+                dy = 0.0
+
+            px = x - dx
+            py = y - dy
+            rx = px * math.cos(theta) + py * math.sin(theta)
+            ry = -px * math.sin(theta) + py * math.cos(theta)
+
+            if v < -1e-4:
+                collision = (rx >= -rear) & (rx <= 0.0) & (np.abs(ry) <= side)
+            else:
+                collision = (rx >= -rear) & (rx <= front) & (np.abs(ry) <= side)
+
+            if np.any(collision):
+                # Preserve a real detected obstacle at a failed Parking.
+                if self.mode == 'park' and np.any(collision & (rx >= 0.0)):
+                    self.front_blocked = True
+                self.stop()
+                self.get_logger().info('Collision detected', throttle_duration_sec=1.0)
+                return False
+
+        twist = Twist()
+        twist.linear.x = float(v)
+        twist.angular.z = float(w)
+        self.vel.publish(twist)
+        return True
+
     def safe_publish(self, v, w):
+        if self.s1_parking_clock():
+            return self.s1_final_collision_publish(v, w)
 
         if (
             self.scan is None
@@ -1102,12 +1150,11 @@ class ArUcoParking(Node):
             return
         if (odom is None or odom[2] is None
                 or now-odom[1] > 0.7 or self.scan is None
-                or now-self.scan_received > 0.7):
+                or now-self.scan_received > 0.7 or len(self.scan[0]) == 0):
             self.stop()
             if self.motion_end is not None or now-self.motion_requested_at > 1.5:
                 self.finish(False, 'S1 Forward: encoder or LiDAR unavailable')
             return
-        # Require new samples after the request, but do not compare PC and Pi clocks.
         if odom[1] <= self.motion_requested_at or self.scan_received <= self.motion_requested_at:
             self.stop()
             return
@@ -1115,44 +1162,38 @@ class ArUcoParking(Node):
         if self.motion_origin is None:
             self.motion_origin = (np.array([px, py]), np.array([math.cos(yaw), math.sin(yaw)]))
         origin, direction = self.motion_origin
-        progress = float(np.dot(np.array([px, py])-origin, direction))
-        if progress >= self.S1_FORWARD_DISTANCE-self.FORWARD_DISTANCE_TOL:
-            self.finish(True, f'S1 Forward complete: {progress:.3f}m')
+        delta = np.array([px, py]) - origin
+        moved = math.hypot(float(delta[0]), float(delta[1]))
+        if moved >= self.S1_FORWARD_DISTANCE:
+            self.finish(True, f'S1 Forward complete: {moved:.3f}m')
             return
-        # A real Parking collision is not permission to enter the blind zone.
         if self._s1_prior_block:
             self.finish(False, 'S1 Forward: previous Parking obstacle; continue after stop')
             return
-        # Use measured finite returns, not missing-bin percentage or angle gaps.
-        # Reject a wholly unobserved front and explicit nonpositive returns.
-        if self._s1_front_invalid:
-            self.finish(False, 'S1 Forward: '+self._s1_front_reason)
-            return
+
+        # Final's 6 cm would be inside this robot's 6.9 cm front body.
+        # Use 10 cm (6.9 cm + approximately 3 cm clearance) in base_link.
+        # No 16.6 cm sensor-range floor; retain the closest observed obstacle
+        # bound so that a disappearing close object does not become free space.
+        front = 0.10
         x, y = self.scan
-        strip = np.abs(y) <= 0.173
-        calibrated, sensor, extent, clearance, delay, decel = self._forward_config
-        front = max(extent+clearance, max(self.scan_min,sensor)-0.024+clearance)
-        ahead = strip & (x >= 0.0)
+        ahead = (np.abs(y) <= 0.173) & (x >= 0.0)
         nearest = float(np.min(x[ahead])) if np.any(ahead) else float('inf')
-        # A single scalar bound prevents advancing into a previously seen close
-        # object that vanishes below the sensor minimum; no KD-tree or TF matching.
-        if nearest <= front+0.15:
-            self._s1_obstacle_bound = min(self._s1_obstacle_bound, nearest+progress)
-        nearest = min(nearest, self._s1_obstacle_bound-max(progress,0.0))
+        progress = max(0.0, float(np.dot(delta, direction)))
+        if nearest <= 0.316:
+            self._s1_obstacle_bound = min(self._s1_obstacle_bound, nearest + progress)
+        nearest = min(nearest, self._s1_obstacle_bound - progress)
         v = self.S1_FORWARD_SPEED
-        # Final's straight-line swept footprint, with an additional stopping
-        # allowance based on measured speed and actual local receive age.
-        actual = max(v, math.hypot(vx,vy))
-        horizon = max(0.4, delay+max(now-self.scan_received,now-odom[1]))
-        stop = self.stopping_distance(actual,horizon,decel)
-        # Straight-line equivalent of Final's five sampled footprints.
-        # Extend the front rectangle by the stopping allowance.
-        if nearest <= front+max(v*0.4,stop) or np.any(strip & (x >= -0.217) & (x < 0.0)):
+        _, _, _, _, delay, decel = self._forward_config
+        actual = max(v, math.hypot(vx, vy))
+        horizon = max(0.4, delay + max(now-self.scan_received, now-odom[1]))
+        stop_dist = self.stopping_distance(actual, horizon, decel)
+        if nearest <= front + stop_dist:
             self.finish(False, 'S1 Forward: collision clearance reached; continue after stop')
             return
-        cmd = Twist()
-        cmd.linear.x = float(v)
-        self.vel.publish(cmd)
+        if not self.s1_final_collision_publish(v, 0.0, front_dist=front):
+            self.finish(False, 'S1 Forward: collision or LiDAR unavailable')
+            return
         if self.motion_end is None:
             self.motion_end = now + 3.0
         self.motion_last = now
