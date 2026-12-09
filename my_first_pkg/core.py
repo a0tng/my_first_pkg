@@ -15,6 +15,7 @@ import math
 from rcl_interfaces.srv import GetParameters
 
 from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose, NavigateThroughPoses, BackUp
 from tf2_ros import Buffer, TransformListener, TransformException
 from rclpy.qos import qos_profile_sensor_data
@@ -123,6 +124,8 @@ class Core(Node):
         self.manipulator_result = False
         self.motion_result = False
 
+        self._s1_encoder = None
+        self.create_subscription(Odometry, '/odom', self.s1_encoder_callback, qos_profile_sensor_data)
         self.nav_client = ActionClient(
             self, NavigateToPose, '/navigate_to_pose'
         )
@@ -261,22 +264,41 @@ class Core(Node):
         return False
 
     def set_initial_pose_s1(self):
-        # Final: initial-pose service acknowledgement, short settling delay,
-        # then Nav2 availability. No cross-machine timestamp gate on AMCL.
+        # Wait for actual lifecycle readiness before publishing initial pose.
+        # No cross-machine timestamp age requirement or repeated user command.
         try:
-            if not self.initial_pose_client.wait_for_service(timeout_sec=10.0):
-                raise RuntimeError('Initial pose service unavailable')
-            if not self.initialized:
-                response = self.wait_future(
-                    self.initial_pose_client.call_async(Trigger.Request()), 15.0)
-                if not response.success:
-                    raise RuntimeError('Initial pose service rejected')
-                time.sleep(1.0)
-            if not rclpy.ok() or not self.nav_client.wait_for_server(timeout_sec=10.0):
+            self.get_logger().info('S1 waiting for AMCL and Nav2 readiness')
+            if not self.wait_active(self.amcl_state_client, timeout=25.0):
+                raise RuntimeError('AMCL unavailable')
+            if not self.wait_active(self.bt_state_client, timeout=25.0):
+                raise RuntimeError('BT navigator unavailable')
+            if not self.nav_client.wait_for_server(timeout_sec=10.0):
                 raise RuntimeError('Navigation action server unavailable')
-            self.initialized = True
-            self.get_logger().info('S1 initial pose acknowledged; Nav2 action ready')
-            return True
+            if not self.initialized:
+                if not self.initial_pose_client.wait_for_service(timeout_sec=10.0):
+                    raise RuntimeError('Initial pose service unavailable')
+                for attempt in range(2):
+                    response = self.wait_future(
+                        self.initial_pose_client.call_async(Trigger.Request()), 15.0)
+                    if not response.success:
+                        raise RuntimeError('Initial pose service rejected')
+                    time.sleep(1.0)
+                    deadline = time.monotonic() + 4.0
+                    while rclpy.ok() and time.monotonic() < deadline:
+                        try:
+                            tf = self.tf_buffer.lookup_transform('map', 'base_link', Time())
+                            p = tf.transform.translation
+                            if all(math.isfinite(v) for v in (p.x,p.y,p.z)):
+                                self.initialized = True
+                                self.get_logger().info('S1 initial pose acknowledged; Nav2 action ready')
+                                return True
+                        except TransformException:
+                            pass
+                        time.sleep(0.1)
+                    self.get_logger().warn('S1 map TF unavailable after initial pose; attempt %d/2' % (attempt+1))
+                raise RuntimeError('S1 map TF unavailable')
+            self.get_logger().info('S1 already initialized; Nav2 action ready')
+            return rclpy.ok()
         except Exception as exc:
             self.get_logger().error(str(exc))
             return False
@@ -594,6 +616,56 @@ class Core(Node):
         return self.motion_result
 
     
+    def s1_encoder_callback(self, msg):
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        previous = self._s1_encoder
+        if stamp <= 0 or (previous is not None and stamp <= previous[0]):
+            return
+        p = msg.pose.pose.position
+        t = msg.twist.twist
+        values = (p.x,p.y,t.linear.x,t.linear.y,t.angular.z)
+        valid = (msg.header.frame_id.lstrip('/') == 'odom'
+                 and msg.child_frame_id.lstrip('/') in ('base_link','base_footprint')
+                 and all(math.isfinite(v) for v in values))
+        self._s1_encoder = (stamp,time.monotonic(),values if valid else None)
+
+    def s1_encoder_xy(self):
+        sample = self._s1_encoder
+        if sample is not None and sample[2] is not None and 0 <= time.monotonic()-sample[1] <= 0.5:
+            return sample[2][:2]
+        return None
+
+    def wait_s1_stationary(self):
+        # Only after the parking controller has stopped. Use measured wheel
+        # velocity and two distinct new encoder samples, not ROS wall-clock age.
+        self.stop_parking()
+        start = time.monotonic()
+        deadline = start+3.0
+        last = -1
+        stable = None
+        while rclpy.ok() and time.monotonic()<deadline:
+            sample = self._s1_encoder
+            now = time.monotonic()
+            if sample is not None and sample[0]>last:
+                last = sample[0]
+                if sample[2] is not None and sample[1]>start and 0<=now-sample[1]<=0.35:
+                    x,y,vx,vy,wz = sample[2]
+                    if math.hypot(vx,vy)<=0.015 and abs(wz)<=0.05:
+                        if stable is None:
+                            stable=(sample[0],sample[1],x,y)
+                        elif (sample[0]-stable[0]>=100_000_000
+                              and sample[1]-stable[1]>=0.10
+                              and math.hypot(x-stable[2],y-stable[3])<=0.003):
+                            return True
+                    else:
+                        stable=None
+                else:
+                    stable=None
+            if sample is None or now-sample[1]>0.35:
+                stable=None
+            time.sleep(0.05)
+        return False
+
     def wait_forward_stationary(self):
         # Ensure the base has actually stopped before starting the arm.
         # Three distinct fresh TF observations, two stationary intervals.
@@ -632,14 +704,15 @@ class Core(Node):
 
     def safe_forward(self, scenario1=False):
 
-        before = self.get_base_xy()
+        before = self.s1_encoder_xy() if scenario1 else self.get_base_xy()
 
         ok = self.timed_motion(True, scenario1=scenario1)
-        if not self.wait_forward_stationary():
+        stopped = self.wait_s1_stationary() if scenario1 else self.wait_forward_stationary()
+        if not stopped:
             self.stop_parking()
             raise RuntimeError('Forward termination not physically confirmed; arm inhibited')
 
-        after = self.get_base_xy()
+        after = self.s1_encoder_xy() if scenario1 else self.get_base_xy()
 
         if before is not None and after is not None:
 
@@ -1067,7 +1140,7 @@ class Core(Node):
         point = self.get_locked_object_s1(marker)
         if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
             self.stop_parking()
-            if not self.wait_forward_stationary():
+            if not self.wait_s1_stationary():
                 raise RuntimeError(f'{area}: base termination unknown')
             record(f'{area} Forward/arm: no valid target', False)
             return

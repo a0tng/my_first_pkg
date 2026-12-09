@@ -160,6 +160,7 @@ class ArUcoParking(Node):
         self._forward_base = None
         self._forward_pose = None
         self._forward_odom = None
+        self._s1_encoder = None
         self._forward_last_cmd = 0.0
         self._motion_request_ns = 0
         self._forward_config = None
@@ -264,7 +265,9 @@ class ArUcoParking(Node):
 
     def scan_callback(self, msg):
         if (msg.header.frame_id.lstrip('/') != 'base_scan'
-                or (not self.s1_parking_clock() and not self.fresh(msg.header.stamp))):
+                or (not self.s1_parking_clock()
+                    and not (self._s1_forward and self.mode == 'motion')
+                    and not self.fresh(msg.header.stamp))):
             self.scan = None
             return
         ns = Time.from_msg(msg.header.stamp).nanoseconds
@@ -333,6 +336,7 @@ class ArUcoParking(Node):
         self.vel.publish(Twist())
 
     def forward_odom_callback(self, msg):
+        self.cache_s1_encoder(msg)
         # Cache only the newest measured twist; no TF or arrays in the callback.
         stamp = Time.from_msg(msg.header.stamp).nanoseconds
         if self._forward_odom is not None and stamp <= self._forward_odom[0]:
@@ -342,6 +346,29 @@ class ArUcoParking(Node):
             return
         t = msg.twist.twist
         self._forward_odom = (stamp, float(t.linear.x), float(t.linear.y), float(t.angular.z))
+
+    def cache_s1_encoder(self, msg):
+        # Separate scenario-1 pose cache: use actual encoder odometry, not TF.
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        if stamp <= 0:
+            return
+        previous = self._s1_encoder
+        if previous is not None and stamp <= previous[0]:
+            return
+        pose, twist = msg.pose.pose, msg.twist.twist
+        p, q = pose.position, pose.orientation
+        values = (p.x, p.y, q.x, q.y, q.z, q.w,
+                  twist.linear.x, twist.linear.y, twist.angular.z)
+        valid = (msg.header.frame_id.lstrip('/') == 'odom'
+                 and msg.child_frame_id.lstrip('/') in ('base_link', 'base_footprint')
+                 and all(math.isfinite(v) for v in values)
+                 and 0.9 <= math.sqrt(sum(v*v for v in values[2:6])) <= 1.1)
+        if not valid:
+            self._s1_encoder = (stamp, time.monotonic(), None)
+            return
+        yaw = Rotation.from_quat(values[2:6]).as_euler('xyz')[2]
+        self._s1_encoder = (stamp, time.monotonic(),
+                            (p.x, p.y, float(yaw), *values[6:]))
 
     def read_forward_config(self):
         calibrated = bool(self.get_parameter('forward_calibrated').value)
@@ -688,6 +715,9 @@ class ArUcoParking(Node):
         if response.success:
             self._s1_forward = True
             self.motion_speed = self.S1_FORWARD_SPEED
+            self._s1_prior_block = self.front_blocked
+            self._s1_obstacle_bound = float('inf')
+            self._s1_bound_scan = -1
             self._s1_ignore_lateral = bool(self.get_parameter('forward_ignore_lateral_unknown').value)
         return response
 
@@ -1076,6 +1106,89 @@ class ArUcoParking(Node):
         # 30% visual correction; no new alignment state or extra rotation at goal.
         return heading + 0.3 * delta
 
+    def tick_s1_forward(self, now):
+        # Local receipt age + advancing source stamps, as in the S1 Parking path.
+        # No acquisition-time TF lookup or cross-machine clock comparison.
+        def fail(reason):
+            self.finish(False, reason)
+        if now - self.motion_requested_at > 3.0:
+            fail('S1 Forward time limit')
+            return
+        odom = self._s1_encoder
+        scan_ok = (self.scan is not None and self.scan_stamp is not None
+                   and self.scan_received > self.motion_requested_at
+                   and 0.0 <= now-self.scan_received <= 0.35
+                   and not self.forward_scan_invalid())
+        odom_ok = (odom is not None and odom[2] is not None
+                   and odom[1] > self.motion_requested_at
+                   and 0.0 <= now-odom[1] <= 0.35)
+        if not scan_ok or not odom_ok:
+            self.stop()
+            if self.motion_end is not None or now-self.motion_requested_at > 1.0:
+                fail('S1 Forward: fresh scan/encoder unavailable: '+self.forward_scan_reason())
+            return
+        px, py, yaw, vx, vy, wz = odom[2]
+        if abs(wz) > 0.15 or abs(vy) > 0.02 or vx < -0.02:
+            fail('S1 Forward: base not moving straight')
+            return
+        if self.motion_origin is None:
+            self.motion_origin = (np.array([px,py]), np.array([math.cos(yaw),math.sin(yaw)]))
+        origin, direction = self.motion_origin
+        delta = np.array([px,py])-origin
+        progress = float(np.dot(delta,direction))
+        if progress >= self.S1_FORWARD_DISTANCE-self.FORWARD_DISTANCE_TOL:
+            self.finish(True, f'S1 Forward distance reached: {progress:.3f}m')
+            return
+        if self.motion_end is not None and now >= self.motion_end:
+            fail(f'S1 Forward time ended: {progress:.3f}m')
+            return
+        if self.motion_last is not None and now-self.motion_last > 0.35:
+            fail('S1 Forward command interrupted')
+            return
+        # Parking detected an actual obstacle: never blindly advance past it.
+        if self._s1_prior_block:
+            fail('S1 Forward: obstacle previously detected during Parking')
+            return
+        x,y = self.scan
+        strip = np.abs(y) <= 0.173
+        if np.any(strip & (x >= -0.217) & (x < 0.0)):
+            fail('S1 Forward: side/body obstacle')
+            return
+        ahead = strip & (x >= 0.0)
+        nearest = float(np.min(x[ahead])) if np.any(ahead) else float('inf')
+        calibrated,sensor,extent,clearance,delay,decel = self._forward_config
+        front = max(extent+clearance, max(self.scan_min,sensor)-0.024+clearance)
+        # Keep a conservative distance bound for nearby obstacles, even when
+        # a subsequent scan loses them. No per-point matching or scan-time TF.
+        ns = Time.from_msg(self.scan_stamp).nanoseconds
+        if ns != self._s1_bound_scan:
+            if nearest <= front+0.15:
+                bound = nearest + progress
+                self._s1_obstacle_bound = min(self._s1_obstacle_bound,bound)
+            self._s1_bound_scan = ns
+        nearest = min(nearest,self._s1_obstacle_bound-max(progress,0.0))
+        available = nearest-front
+        # Include arrival age and margin for a control interval. No claim of
+        # calibrated latency; the old 0.4 s uncalibrated floor is retained.
+        reaction = max(0.4,delay+max(now-self.scan_received,now-odom[1]))
+        actual = max(math.hypot(vx,vy),self._forward_last_cmd)
+        if available <= 0.0 or self.stopping_distance(actual,reaction,decel)>available:
+            fail(f'S1 Forward: stop bound, obstacle={nearest:.3f}m floor={front:.3f}m')
+            return
+        remaining = max(0.0,self.S1_FORWARD_DISTANCE-progress)
+        speed = min(self.S1_FORWARD_SPEED,max(0.03,2.0*remaining),
+                    self.stopping_speed(available,reaction+0.20,decel))
+        if speed < 0.015:
+            fail('S1 Forward: insufficient clearance')
+            return
+        cmd = Twist()
+        cmd.linear.x = float(speed)
+        self.vel.publish(cmd)
+        self._forward_last_cmd = speed
+        if self.motion_end is None:
+            self.motion_end = now + self.motion_duration
+        self.motion_last = now
+
     def tick(self):
 
         now = time.monotonic()
@@ -1094,7 +1207,12 @@ class ArUcoParking(Node):
             self.finish(False, 'Parking timeout')
             return
 
-        # Forward / Backup
+        # Scenario 1 uses direct encoder position and local LiDAR.
+        if self.mode == 'motion' and self._s1_forward:
+            self.tick_s1_forward(now)
+            return
+
+        # Forward / Backup (legacy path)
         if self.mode == 'motion':
             
             # Require a scan acquired after the request, and after any remembered
