@@ -47,7 +47,7 @@
         <joint name="gripper_left_joint" value="-0.01"/>
     </group_state>
     <group_state name="open" group="gripper">
-        <joint name="gripper_left_joint" value="0.01"/>
+        <joint name="gripper_left_joint" value="0.015"/>
     </group_state>
     <!--END EFFECTOR: Purpose: Represent information about an end effector.-->
     <end_effector name="end_effector_link" parent_link="link5" group="gripper"/>
