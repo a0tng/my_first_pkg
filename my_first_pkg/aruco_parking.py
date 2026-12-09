@@ -253,21 +253,24 @@ class ArUcoParking(Node):
         return pos, rot, stamp_ns
 
     def get_marker_3d_point(self):
-        if self.marker_frame is None:
+        # Both real and virtual markers use the same odom-space target.
+        # A cached point in a moving base frame must not be reused.
+        fresh = self.get_fresh_marker_in_odom()
+        pos = fresh[0] if fresh is not None else self.locked_pos
+        if pos is None or not np.all(np.isfinite(pos)):
             return None
 
         for frame_id in ('base_footprint', 'base_link'):
             try:
-                trans = self.tf_buffer.lookup_transform(
-                    frame_id, self.marker_frame, Time()
-                )
+                trans = self.tf_buffer.lookup_transform(frame_id, 'odom', Time())
+                t, r = self.unpack_tf(trans)
+                xyz = r.apply(pos) + t
+                if not np.all(np.isfinite(xyz)):
+                    continue
                 pt = PointStamped()
                 pt.header.frame_id = frame_id
-                pt.header.stamp = self.get_clock().now().to_msg()
-                pt.point.x = trans.transform.translation.x
-                pt.point.y = trans.transform.translation.y
-                pt.point.z = trans.transform.translation.z
-                self.last_marker_point = pt
+                pt.header.stamp = trans.header.stamp
+                pt.point.x, pt.point.y, pt.point.z = map(float, xyz)
                 return pt
             except Exception:
                 continue
@@ -276,19 +279,14 @@ class ArUcoParking(Node):
     def publish_marker_target_position(self):
         pt = self.get_marker_3d_point()
         if pt is None:
-            pt = self.last_marker_point
-
-        if pt is not None:
-            pt.header.stamp = self.get_clock().now().to_msg()
-            self.pub_target_position.publish(pt)
-            self.get_logger().info(
-                f'Published /parking/target_position ({pt.header.frame_id}): '
-                f'x={pt.point.x:.3f}, y={pt.point.y:.3f}, z={pt.point.z:.3f}'
-            )
-        else:
-            self.get_logger().warn(
-                'Failed to publish /parking/target_position: no valid TF'
-            )
+            self.get_logger().warn('Failed to publish /parking/target_position: no valid target')
+            return False
+        self.pub_target_position.publish(pt)
+        self.get_logger().info(
+            f'Published /parking/target_position ({pt.header.frame_id}): '
+            f'x={pt.point.x:.3f}, y={pt.point.y:.3f}, z={pt.point.z:.3f}'
+        )
+        return True
 
     def broadcast_locked_marker(self, stamp):
         if self.locked_pos is None or self.locked_rot is None:
@@ -342,8 +340,6 @@ class ArUcoParking(Node):
                     if float(np.dot(n_new, self.locked_normal)) > 0.85:
                         blended = 0.85 * self.locked_normal + 0.15 * n_new
                         self.locked_normal = blended / float(np.linalg.norm(blended))
-
-        self.get_marker_3d_point()
 
     # ---------------- 메인 제어 루프 ----------------
 
@@ -443,7 +439,6 @@ class ArUcoParking(Node):
                     self.sample_positions.append(pos)
                     self.sample_normals.append(n)
                     self.sample_rots.append(rot)
-                    self.get_marker_3d_point()
 
         elapsed = time.monotonic() - self.sample_start_time
         enough = len(self.sample_positions) >= self.SAMPLE_TARGET_COUNT
@@ -603,7 +598,6 @@ class ArUcoParking(Node):
             pos_b, _, _ = fresh
             mx, my = float(pos_b[0]), float(pos_b[1])
             self.visual_lost_since = None
-            self.get_marker_3d_point()
         else:
             rel_m = robot_rot.inv().apply(
                 [
@@ -631,7 +625,10 @@ class ArUcoParking(Node):
                 return
 
             self.fn_stop()
-            self.publish_marker_target_position()
+            if not self.publish_marker_target_position():
+                self.set_init()
+                self.pub_is_completed_parking.publish(Bool(data=False))
+                return
             self.extra_start_x = float(robot_pos[0])
             self.extra_start_y = float(robot_pos[1])
             self.get_logger().info(
@@ -736,7 +733,6 @@ class ArUcoParking(Node):
             self.get_logger().info('Initialize sequences')
         self.target_marker_id = None
         self.marker_frame = None
-        self.last_marker_point = None
         self.search_start_time = 0.0
         self.search_step_idx = 0
         self.search_step_start = 0.0

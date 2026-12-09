@@ -8,7 +8,6 @@
 #-p camera_info_url:=file:///home/ung/.ros/camera_info/pi_camera_320x240.yaml
 import threading
 import time
-import json
 import math
 from rcl_interfaces.srv import GetParameters
 
@@ -80,17 +79,9 @@ class Core(Node):
             10
         )
 
-        self.virtual_status = {}
         self.virtual_select_pub = self.create_publisher(
             Int32,
             '/virtual_marker/select',
-            10
-        )
-
-        self.virtual_status_sub = self.create_subscription(
-            String,
-            '/virtual_marker/status',
-            self.virtual_status_callback,
             10
         )
 
@@ -234,42 +225,6 @@ class Core(Node):
 
         return False
 
-    def set_initial_pose_s1(self):
-        try:
-            if not self.initialized:
-                if not self.wait_active(
-                    self.amcl_state_client, timeout=25.0
-                ):
-                    raise RuntimeError('AMCL unavailable')
-
-                if not self.initial_pose_client.wait_for_service(
-                    timeout_sec=10.0
-                ):
-                    raise RuntimeError('Initial pose service unavailable')
-
-                response = self.wait_future(
-                    self.initial_pose_client.call_async(
-                        Trigger.Request()
-                    ), 15.0
-                )
-
-                if not response.success:
-                    return False
-
-                time.sleep(1.0)
-
-            if not self.nav_client.wait_for_server(
-                timeout_sec=30.0
-            ):
-                raise RuntimeError('Navigation unavailable')
-
-            self.initialized = True
-            self.get_logger().info('Initial pose set. Navigation ready.')
-            return True
-
-        except Exception as exc:
-            self.get_logger().error(str(exc))
-            return False
 
     def set_initial_pose(self):
 
@@ -422,44 +377,7 @@ class Core(Node):
         pose_msg.pose.orientation.w = pose_list[6]
         return pose_msg
     
-    def virtual_status_callback(self, msg):
-        try:
-            data = json.loads(msg.data)
-            self.virtual_status = (
-                data if isinstance(data, dict) else {}
-            )
-        except (ValueError, TypeError):
-            self.virtual_status = {}
 
-    def wait_virtual_marker(self, marker_id, since, timeout=20.0, acquired_since=None):
-
-        deadline = time.monotonic() + timeout
-
-        while rclpy.ok() and time.monotonic() < deadline:
-
-            data = self.virtual_status
-            stamp = data.get('stamp_ns', 0)
-            acquired = data.get('acquired_ns', 0)
-
-            age = self.get_clock().now().nanoseconds - stamp
-
-            if (
-                data.get('valid') is True
-                and data.get('locked') is True
-                and data.get('calibrated') is True
-                and data.get('marker_id') == marker_id
-                and stamp >= since
-                and (
-                    acquired_since is None
-                    or acquired >= acquired_since
-                )
-                and 0 <= age <= 1_000_000_000
-            ):
-                return data.copy()
-
-            time.sleep(0.1)
-
-        return None
 
     def set_detector(self, name, enabled):
         if not enabled and name not in self.active_detectors:
@@ -548,7 +466,7 @@ class Core(Node):
             time.sleep(0.10)
         return False
 
-    def nav2_backup_from_a(self, area='A'):
+    def nav2_backup(self, area):
         # Retreat while retaining the current heading before entering the H corridor.
         # Never retry a collision-blocked Nav2 backup with a blind velocity command.
         client = self.backup_nav_client
@@ -557,9 +475,9 @@ class Core(Node):
             return False
 
         goal = BackUp.Goal()
-        goal.target.x = -0.40 if area == 'A' else -0.20
-        goal.speed = 0.10 if area == 'A' else 0.05
-        goal.time_allowance.sec = 12 if area == 'A' else 8
+        goal.target.x = -0.40
+        goal.speed = 0.10
+        goal.time_allowance.sec = 12
         future = client.send_goal_async(goal)
         try:
             handle = self.wait_future(future, 5.0)
@@ -577,7 +495,7 @@ class Core(Node):
             return False
         result_future = handle.get_result_async()
         try:
-            result = self.wait_future(result_future, 15.0 if area == 'A' else 10.0)
+            result = self.wait_future(result_future, 15.0)
         except TimeoutError:
             self.wait_future(handle.cancel_goal_async(), 3.0)
             result = self.wait_future(result_future, 5.0)
@@ -718,7 +636,7 @@ class Core(Node):
         return ok
         
     
-    def approach(self, area, marker, command, object_name, record, acquired_since=None):
+    def approach(self, area, marker, command, object_name, record):
         self.parking_result = False
         self.parking_event.clear()
         self.parking_in_progress = True
@@ -732,14 +650,6 @@ class Core(Node):
             if not self.wait_forward_stationary():
                 raise RuntimeError(f'{area}: base termination unknown')
             return
-
-        # The virtual source retains its existing acquisition validity gate.
-        if acquired_since is not None:
-            since = self.get_clock().now().nanoseconds
-            valid = self.wait_virtual_marker(marker, since, timeout=2.0,
-                                             acquired_since=acquired_since)
-            if not record(f'{area} target acquisition', valid is not None):
-                return
 
         self.manipulator_result = False
         self.manipulator_event.clear()
@@ -767,7 +677,7 @@ class Core(Node):
                 record('ArUco detector', False)
                 self.get_logger().warn(str(exc))
         self.initialized = False
-        if not self.set_initial_pose_s1():
+        if not self.set_initial_pose():
             self.scenario_running = False
             return
         a_reached = record('Navigation A', self.navigate_step(a_pose, 'A', max_attempts=3, latest_tf=True))
@@ -776,7 +686,7 @@ class Core(Node):
             self.approach('A', marker, 'pick_target', object_name, record)
             # A known planning failure permits backup; unknown execution raises earlier.
             detector(False)
-            record('Backup', self.nav2_backup_from_a())
+            record('Backup', self.nav2_backup('A'))
         c_reached = record(
             'Navigation C',
             self.navigate_c_via_corridor(c_pose) if a_reached
@@ -834,6 +744,7 @@ class Core(Node):
         if len(response.results) != 1 or not response.results[0].successful:
             raise RuntimeError('Target class setting failed')
 
+        self.initialized = False
         if not self.set_initial_pose():
             self.get_logger().warn('Scenario 2 initial pose failed')
             self.scenario_running = False
@@ -841,18 +752,15 @@ class Core(Node):
 
         try:
             if record('Navigation B', self.navigate_step(b_pose, 'B')):
-                self.virtual_status = {}
-                selection_since = self.get_clock().now().nanoseconds
                 self.virtual_select_pub.publish(Int32(data=marker))
                 self.set_detector('yolo', True)
 
-                self.approach('B', marker, 'pick_virtual_direct', object_name,
-                              record, acquired_since=selection_since)
+                self.approach('B', marker, 'pick_virtual_direct', object_name, record)
 
                 # Manipulator timeout or unknown execution raises before this point.
                 self.virtual_select_pub.publish(Int32(data=-1))
                 self.set_detector('yolo', False)
-                record('B Backup', self.nav2_backup_from_a('B'))
+                record('B Backup', self.nav2_backup('B'))
 
             # B and C are on the same lower side of the H map.
             # No A->C corridor waypoints, no intermediate orientation goals.
