@@ -1,29 +1,3 @@
-#!/usr/bin/env python3
-
-################################################################################
-# Copyright 2023 ROBOTIS CO., LTD.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-################################################################################
-
-# Hybrid ArUco Parking based on final_project + my_first_pkg-real strengths:
-# - Clock-skew-immune TF freshness tracking (local monotonic time on TF change)
-# - Step-and-pause left/right sweep search (eliminates motion blur on 2.5 cm markers)
-# - Multi-frame median sampling of marker position & normal in odom frame
-# - Bidirectional (forward + reverse) pre-parking approach to 0.42 m in front of marker
-# - Center-first visual alignment (aligns to marker center, stops forward motion if > 6 deg off,
-#   and micro-centers within 1 cm before 0.07 m extra move)
-
 from enum import Enum
 import math
 import time
