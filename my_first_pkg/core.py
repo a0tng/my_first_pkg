@@ -1153,8 +1153,7 @@ class Core(Node):
             # A known planning failure permits backup; unknown execution raises earlier.
             detector(False)
             record('Backup', self.nav2_backup_from_a())
-        c_reached = record('Navigation C', self.navigate_c_via_corridor(c_pose) if a_reached
-                           else self.navigate_step(c_pose, 'C', latest_tf=True))
+        c_reached = record('Navigation C', self.navigate_step(c_pose, 'C', latest_tf=True))
         if c_reached:
             detector(True)
             self.s1_approach('C', goal_marker, 'place_physical', object_name, record)
