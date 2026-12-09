@@ -1,3 +1,29 @@
+#!/usr/bin/env python3
+
+################################################################################
+# Copyright 2023 ROBOTIS CO., LTD.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+################################################################################
+
+# Hybrid ArUco Parking based on final_project + my_first_pkg-real strengths:
+# - Clock-skew-immune TF freshness tracking (local monotonic time on TF change)
+# - Step-and-pause left/right sweep search (eliminates motion blur on 2.5 cm markers)
+# - Multi-frame median sampling of marker position & normal in odom frame
+# - Bidirectional (forward + reverse) pre-parking approach to 0.42 m in front of marker
+# - Center-first visual alignment (aligns to marker center, stops forward motion if > 6 deg off,
+#   and micro-centers within 1 cm before 0.07 m extra move)
+
 from enum import Enum
 import math
 import time
@@ -7,7 +33,6 @@ from nav_msgs.msg import Odometry
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation
@@ -54,7 +79,7 @@ class ArUcoParking(Node):
     LIDAR_FRESH_LIMIT = 0.7
 
     def __init__(self):
-        super().__init__('scenario1_parking', use_global_arguments=False)
+        super().__init__('aruco_parking')
 
         # 0.20 m 파킹 정지 후 그리퍼 작업 반경 확보를 위한 추가 이동 거리 [m] 및 속도 [m/s]
         self.declare_parameter('extra_distance', 0.07)
@@ -70,7 +95,7 @@ class ArUcoParking(Node):
         )
         self.sub_marker_id = self.create_subscription(
             Int32,
-            '/scenario1/target_marker_id',
+            '/target_marker_id',
             self.marker_id_callback,
             10,
         )
@@ -85,10 +110,10 @@ class ArUcoParking(Node):
             Twist, '/cmd_vel', qos_profile=QoSProfile(depth=10)
         )
         self.pub_is_completed_parking = self.create_publisher(
-            Bool, '/scenario1/is_parking_completed', 10
+            Bool, '/is_parking_completed', 10
         )
         self.pub_target_position = self.create_publisher(
-            PointStamped, '/scenario1/aruco/target_position', 10
+            PointStamped, '/parking/target_position', 10
         )
 
         self.ParkingSequence = Enum(
@@ -283,12 +308,12 @@ class ArUcoParking(Node):
             pt.header.stamp = self.get_clock().now().to_msg()
             self.pub_target_position.publish(pt)
             self.get_logger().info(
-                f'Published /aruco/target_position ({pt.header.frame_id}): '
+                f'Published /parking/target_position ({pt.header.frame_id}): '
                 f'x={pt.point.x:.3f}, y={pt.point.y:.3f}, z={pt.point.z:.3f}'
             )
         else:
             self.get_logger().warn(
-                'Failed to publish /aruco/target_position: no valid TF'
+                'Failed to publish /parking/target_position: no valid TF'
             )
 
     def broadcast_locked_marker(self, stamp):
@@ -653,7 +678,6 @@ class ArUcoParking(Node):
 
         self.safe_publish(v, w)
 
-
     def seq_extra_move(self, robot_pos):
         target_dist = abs(self.extra_distance)
         if target_dist < 1e-4 or self.extra_start_x is None:
@@ -675,9 +699,7 @@ class ArUcoParking(Node):
 
         direction = 1.0 if self.extra_distance >= 0.0 else -1.0
         v = direction * abs(self.extra_speed)
-        if not self.safe_publish(v, 0.0, front_dist=0.10):
-            self.set_init()
-            self.pub_is_completed_parking.publish(Bool(data=False))
+        self.safe_publish(v, 0.0, front_dist=0.06)
 
     # ---------------- 속도 제어 및 충돌 방지 ----------------
 
@@ -770,24 +792,16 @@ class ArUcoParking(Node):
 
 
 def main(args=None):
-    from my_first_pkg.scenario2_parking import Scenario2Parking
     rclpy.init(args=args)
     node = ArUcoParking()
-    scenario2 = Scenario2Parking()
-    executor = SingleThreadedExecutor()
-    executor.add_node(node)
-    executor.add_node(scenario2)
     try:
-        executor.spin()
+        rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
         if rclpy.ok():
             node.fn_stop()
-            scenario2.stop()
-        executor.shutdown()
         node.destroy_node()
-        scenario2.destroy_node()
         rclpy.try_shutdown()
 
 

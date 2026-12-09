@@ -28,7 +28,6 @@ from rcl_interfaces.srv import SetParameters
 from rclpy.parameter import Parameter
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
-from std_srvs.srv import SetBool
 from rclpy.qos import (QoSProfile,ReliabilityPolicy,DurabilityPolicy)
 
 class Core(Node):
@@ -56,14 +55,6 @@ class Core(Node):
             '/target_marker_id',
             10
         )
-        self.s1_target_marker_pub = self.create_publisher(Int32, '/scenario1/target_marker_id', 10)
-        self.s1_manipulator_pub = self.create_publisher(String, '/scenario1/manipulator_control', 10)
-        self.s1_parking_event = threading.Event()
-        self.s1_manipulator_event = threading.Event()
-        self.s1_parking_result = False
-        self.s1_manipulator_result = False
-        self.create_subscription(Bool, '/scenario1/is_parking_completed', self.s1_parking_callback, 10)
-        self.create_subscription(Bool, '/scenario1/is_manipulator_completed', self.s1_manipulator_callback, 10)
         self.manipulator_pub = self.create_publisher(
             String,
             '/manipulator_control',
@@ -118,11 +109,9 @@ class Core(Node):
         
         self.parking_event = threading.Event()
         self.manipulator_event = threading.Event()
-        self.motion_event = threading.Event()
 
         self.parking_result = False
         self.manipulator_result = False
-        self.motion_result = False
 
         self.nav_client = ActionClient(
             self, NavigateToPose, '/navigate_to_pose'
@@ -132,21 +121,6 @@ class Core(Node):
 
         # Nav2 Humble collision-checked BackUp action, separate from DWB.
         self.backup_nav_client = ActionClient(self, BackUp, '/backup')
-
-        self.motion_client = self.create_client(
-            SetBool, '/parking_motion'
-        )
-
-        self.stop_client = self.create_client(
-            Trigger, '/parking_stop'
-        )
-
-        self.motion_sub = self.create_subscription(
-            Bool,
-            '/parking_motion_done',
-            self.motion_callback,
-            10
-        )
 
         self.amcl_state_client = self.create_client(
             GetState, '/amcl/get_state'
@@ -427,15 +401,6 @@ class Core(Node):
             f'Manipulator result: {msg.data}'
         )
 
-    def motion_callback(self, msg: Bool):
-
-        self.motion_result = msg.data
-        self.motion_event.set()
-
-        self.get_logger().info(
-            f'Motion result: {msg.data}'
-        )
-
     def amcl_pose_callback(self, msg):
 
         self.amcl_pose_stamp = Time.from_msg(
@@ -537,78 +502,15 @@ class Core(Node):
                    self.target_marker_pub.publish(Int32(data=-1))
                    self.scenario_running = True
                    self.get_logger().error('Parking stop requested. Check robot.')
-                else:
-                    for name in tuple(self.active_detectors):
-                        try:
-                            self.set_detector(name, False)
-                        except Exception as e:
-                            self.get_logger().error(str(e))
-                            self.scenario_running = True
+                for name in tuple(self.active_detectors):
+                    try:
+                        self.set_detector(name, False)
+                    except Exception as e:
+                        self.get_logger().error(str(e))
+                        self.scenario_running = True
             finally:
                 self.perception_worker_active = False
     
-    
-    def stop_parking(self):
-
-        if not self.stop_client.wait_for_service(
-            timeout_sec=2.0
-        ):
-            raise RuntimeError('Parking stop unavailable')
-
-        response = self.wait_future(
-            self.stop_client.call_async(Trigger.Request()),
-            2.0
-        )
-
-        if not response.success:
-            raise RuntimeError('Parking stop failed')
-
-    def timed_motion(self, forward):
-
-        client = self.motion_client
-        if not client.wait_for_service(
-            timeout_sec=3.0
-        ):
-            raise RuntimeError('Motion controller unavailable')
-
-        self.motion_result = False
-        self.motion_event.clear()
-
-        req = SetBool.Request()
-        req.data = forward
-
-        name = 'Forward' if forward else 'Backup'
-
-        self.get_logger().info(f'Starting {name}')
-
-        try:
-            response = self.wait_future(
-                client.call_async(req),
-                3.0
-            )
-
-        except TimeoutError:
-            self.stop_parking()
-            raise RuntimeError(
-                f'{name} acceptance unknown'
-            )
-
-        if not response.success:
-            self.stop_parking()
-            return False
-
-        if not self.motion_event.wait(timeout=5.0):
-
-            self.stop_parking()
-
-            self.get_logger().warn(
-                f'{name} timeout'
-            )
-
-            return False
-
-        return self.motion_result
-
     
     def wait_forward_stationary(self):
         # Ensure the base has actually stopped before starting the arm.
@@ -646,149 +548,13 @@ class Core(Node):
             time.sleep(0.10)
         return False
 
-    def safe_forward(self):
-
-        before = self.get_base_xy()
-
-        ok = self.timed_motion(True)
-        stopped = self.wait_forward_stationary()
-        if not stopped:
-            self.stop_parking()
-            raise RuntimeError('Forward termination not physically confirmed; arm inhibited')
-
-        after = self.get_base_xy()
-
-        if before is not None and after is not None:
-
-            distance = (
-                (after[0] - before[0]) ** 2
-                + (after[1] - before[1]) ** 2
-            ) ** 0.5
-
-            self.get_logger().info(
-                f'Forward displacement: '
-                f'{distance * 100:.1f} cm '
-                f'(nominal: {5.0:.1f} cm)'
-            )
-
-        else:
-
-            self.get_logger().warn(
-                'Forward displacement unavailable'
-            )
-
-        return ok
-
-    def safe_backup(self):
-
-        before = self.get_base_xy()
-
-        ok = self.timed_motion(False)
-
-        after = self.get_base_xy()
-
-        # 후진 명령만 나가고 실제로 움직이지 않은 경우 확인
-        if before is not None and after is not None:
-
-            distance = (
-                (after[0] - before[0]) ** 2
-                + (after[1] - before[1]) ** 2
-            ) ** 0.5
-
-            if distance < 0.02:
-                return False
-
-        return ok
-
-    def get_base_xy(self):
-
-        try:
-            tf = self.tf_buffer.lookup_transform(
-                'odom', 'base_link', Time()
-            )
-
-            age = (
-                self.get_clock().now().nanoseconds
-                - Time.from_msg(tf.header.stamp).nanoseconds
-            ) / 1e9
-
-            if not -0.05 <= age <= 0.5:
-                return None
-
-            p = tf.transform.translation
-
-            return p.x, p.y
-
-        except TransformException:
-            return None
-    
-    def park(self, marker_id):
-
-        self.parking_result = False
-        self.parking_event.clear()
-        self.parking_in_progress = True
-
-        self.target_marker_pub.publish(Int32(data=marker_id))
-        timeout = 32.0
-        if not self.parking_event.wait(timeout=timeout):
-
-            self.stop_parking()
-            self.parking_in_progress = False
-
-            self.get_logger().warn(
-                'Parking timeout. Continue to Forward.'
-            )
-
-            return False
-
-        self.parking_in_progress = False
-
-        return self.parking_result
-
-    def get_locked_object(self, marker_id):
-
-        since = self.get_clock().now().nanoseconds
-
-        deadline = time.monotonic() + 2.0
-
-        while rclpy.ok() and time.monotonic() < deadline:
-
-            try:
-
-                tf = self.tf_buffer.lookup_transform(
-                    'base_footprint',
-                    (f'locked_ar_marker_{marker_id}' if marker_id == 200
-                     else f'locked_object_{marker_id}'),
-                    Time()
-                )
-
-                stamp = Time.from_msg(
-                    tf.header.stamp
-                ).nanoseconds
-
-                age = (
-                    self.get_clock().now().nanoseconds
-                    - stamp
-                ) / 1e9
-
-                if stamp >= since and 0.0 <= age <= 0.5:
-
-                    return tf.transform.translation
-
-            except TransformException:
-                pass
-
-            time.sleep(0.05)
-
-        return None
-    
     def nav2_backup_from_a(self, area='A'):
         # Retreat while retaining the current heading before entering the H corridor.
         # Never retry a collision-blocked Nav2 backup with a blind velocity command.
         client = self.backup_nav_client
         if not client.wait_for_server(timeout_sec=3.0):
-            self.get_logger().warn('Nav2 BackUp unavailable; using existing guarded Backup')
-            return self.safe_backup()
+            self.get_logger().warn('Nav2 BackUp unavailable; no backup motion issued')
+            return False
 
         goal = BackUp.Goal()
         goal.target.x = -0.40 if area == 'A' else -0.20
@@ -916,6 +682,7 @@ class Core(Node):
         result_future = handle.get_result_async()
 
         try:
+
             result = self.wait_future(
                 result_future, 120.0
             )
@@ -951,60 +718,35 @@ class Core(Node):
         return ok
         
     
-    def manipulate_step(self, command, object_name, marker_id):
+    def approach(self, area, marker, command, object_name, record, acquired_since=None):
+        self.parking_result = False
+        self.parking_event.clear()
+        self.parking_in_progress = True
+        self.target_marker_pub.publish(Int32(data=marker))
 
-        point = self.get_locked_object(marker_id)
-
-        if point is None:
-
-            self.get_logger().warn(
-                f'{command}: object coordinate unavailable'
-            )
-
-            return False
-
-        self.manipulator_result = False
-        self.manipulator_event.clear()
-
-        msg = String()
-
-        msg.data = (
-            f'{command}:{object_name}:'
-            f'{point.x}:{point.y}:{point.z}'
-        )
-
-        self.manipulator_pub.publish(msg)
-
-        if not self.manipulator_event.wait(timeout=60.0):
-            raise RuntimeError(
-                'Manipulator completion unknown. Stop base motion.'
-            )
-
-        return self.manipulator_result
-    
-    def s1_parking_callback(self, msg: Bool):
-        self.s1_parking_result = msg.data
-        self.s1_parking_event.set()
-
-    def s1_manipulator_callback(self, msg: Bool):
-        self.s1_manipulator_result = msg.data
-        self.s1_manipulator_event.set()
-
-    def s1_approach(self, area, marker, command, object_name, record):
-        self.s1_parking_event.clear()
-        self.s1_target_marker_pub.publish(Int32(data=marker))
-        if not self.s1_parking_event.wait(timeout=90.0):
-            self.s1_target_marker_pub.publish(Int32(data=-1))
+        if not self.parking_event.wait(timeout=90.0):
             raise RuntimeError(f'{area}: Parking completion unknown; stop requested')
-        if not record(f'{area} Parking+Forward', self.s1_parking_result):
+
+        self.parking_in_progress = False
+        if not record(f'{area} Parking+Forward', self.parking_result):
             if not self.wait_forward_stationary():
                 raise RuntimeError(f'{area}: base termination unknown')
             return
-        self.s1_manipulator_event.clear()
-        self.s1_manipulator_pub.publish(String(data=f'{command}:{object_name}'))
-        if not self.s1_manipulator_event.wait(timeout=180.0):
+
+        # The virtual source retains its existing acquisition validity gate.
+        if acquired_since is not None:
+            since = self.get_clock().now().nanoseconds
+            valid = self.wait_virtual_marker(marker, since, timeout=2.0,
+                                             acquired_since=acquired_since)
+            if not record(f'{area} target acquisition', valid is not None):
+                return
+
+        self.manipulator_result = False
+        self.manipulator_event.clear()
+        self.manipulator_pub.publish(String(data=f'{command}:{object_name}'))
+        if not self.manipulator_event.wait(timeout=180.0):
             raise RuntimeError(f'{area}: Manipulator termination unknown; base inhibited')
-        record(f'{area} {command}', self.s1_manipulator_result)
+        record(f'{area} {command}', self.manipulator_result)
 
     def run_scenario1(self):
         self.scenario_running = True
@@ -1031,16 +773,20 @@ class Core(Node):
         a_reached = record('Navigation A', self.navigate_step(a_pose, 'A', max_attempts=3, latest_tf=True))
         if a_reached:
             detector(True)
-            self.s1_approach('A', marker, 'pick_target', object_name, record)
+            self.approach('A', marker, 'pick_target', object_name, record)
             # A known planning failure permits backup; unknown execution raises earlier.
             detector(False)
             record('Backup', self.nav2_backup_from_a())
-        c_reached = record('Navigation C', self.navigate_step(c_pose, 'C', latest_tf=True))
+        c_reached = record(
+            'Navigation C',
+            self.navigate_c_via_corridor(c_pose) if a_reached
+            else self.navigate_step(c_pose, 'C', latest_tf=True)
+        )
         if c_reached:
             detector(True)
-            self.s1_approach('C', goal_marker, 'place_target', object_name, record)
+            self.approach('C', goal_marker, 'place_target', object_name, record)
             detector(False)
-        self.s1_target_marker_pub.publish(Int32(data=-1))
+        self.target_marker_pub.publish(Int32(data=-1))
         if failures:
             self.get_logger().warn(f'Scenario finished with failures: {failures}')
         else:
@@ -1100,25 +846,8 @@ class Core(Node):
                 self.virtual_select_pub.publish(Int32(data=marker))
                 self.set_detector('yolo', True)
 
-                # Common parking: 3 s stationary, then at most one +/-15 deg sweep.
-                record('B Parking', self.park(marker))
-
-                def fresh_virtual():
-                    since = self.get_clock().now().nanoseconds
-                    return self.wait_virtual_marker(marker, since, timeout=2.0,
-                                                    acquired_since=selection_since)
-
-                # Normal parking failure is not fatal if a valid target exists.
-                if fresh_virtual() is not None and self.get_locked_object(marker) is not None:
-                    record('B Forward', self.safe_forward())
-                    # Use the parking node's fresh odom-transformed target, not
-                    # the legacy grasp_ref with pre-subtracted MoveIt offsets.
-                    if fresh_virtual() is not None:
-                        record('B Pick', self.manipulate_step('pick_virtual_direct', object_name, marker))
-                    else:
-                        record('B Pick: target expired', False)
-                else:
-                    record('B Forward/Pick: no valid target', False)
+                self.approach('B', marker, 'pick_virtual_direct', object_name,
+                              record, acquired_since=selection_since)
 
                 # Manipulator timeout or unknown execution raises before this point.
                 self.virtual_select_pub.publish(Int32(data=-1))
@@ -1129,12 +858,7 @@ class Core(Node):
             # No A->C corridor waypoints, no intermediate orientation goals.
             if record('Navigation C', self.navigate_step(c_pose, 'C')):
                 self.set_detector('aruco', True)
-                record('C Parking', self.park(goal_marker))
-                if self.get_locked_object(goal_marker) is not None:
-                    record('C Forward', self.safe_forward())
-                    record('C Place', self.manipulate_step('place_physical', object_name, goal_marker))
-                else:
-                    record('C Forward/Place: no valid target', False)
+                self.approach('C', goal_marker, 'place_physical', object_name, record)
                 self.set_detector('aruco', False)
 
             if failures:
