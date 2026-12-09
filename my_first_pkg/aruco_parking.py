@@ -242,26 +242,15 @@ class ArUcoParking(Node):
         if not full_scan:
             return True, 'incomplete scan'
         finite = np.isfinite(ranges)
-        # Zero/negative returns are not clearance; keep them fail-closed.
         if np.any(front & (np.isneginf(ranges) | (finite & (ranges <= 0.0)))):
-            return True, 'zero/negative front return'
-        # Nominal LDS-02 minimum, not the driver's range_min=0 metadata.
-        if np.any(swept & finite & (ranges < max(rmin, 0.16))):
-            return True, 'under-range swept-front return'
-        # Actual finite points remain in the original collision point cloud.
-        # Positive infinity is not evidence of measured coverage here.
-        observed = swept & valid & (ranges > 0.0)
-        count = int(np.count_nonzero(swept))
-        if count == 0 or np.count_nonzero(observed) < 0.60 * count:
-            return True, 'insufficient swept-front coverage'
-        # Sort bearings to handle the zero/2pi wrap. Include sector edges.
-        bearings = np.arctan2(sin_a, cos_a)
-        sector = bearings[swept]
-        seen = np.sort(bearings[observed])
-        gaps = np.diff(np.concatenate(([np.min(sector)], seen, [np.max(sector)])))
-        if np.any(gaps > math.radians(15.0)):
-            return True, 'large swept-front observation gap'
-        return False, 'valid with bounded missing bins'
+            return True, 'invalid near return'
+        # Final ignores isolated missing bins; retain explicit close returns.
+        if np.any(swept & finite & (ranges < max(rmin,0.16))):
+            return True, 'near/under-range return'
+        center = swept & (np.abs(sin_a) <= math.sin(math.radians(20.0)))
+        if not np.any(center & valid & (ranges > 0.0)):
+            return True, 'no measured central forward returns'
+        return False, 'finite returns available'
 
     def scan_callback(self, msg):
         if (msg.header.frame_id.lstrip('/') != 'base_scan'
@@ -1107,86 +1096,65 @@ class ArUcoParking(Node):
         return heading + 0.3 * delta
 
     def tick_s1_forward(self, now):
-        # Local receipt age + advancing source stamps, as in the S1 Parking path.
-        # No acquisition-time TF lookup or cross-machine clock comparison.
-        def fail(reason):
-            self.finish(False, reason)
-        if now - self.motion_requested_at > 3.0:
-            fail('S1 Forward time limit')
-            return
         odom = self._s1_encoder
-        scan_ok = (self.scan is not None and self.scan_stamp is not None
-                   and self.scan_received > self.motion_requested_at
-                   and 0.0 <= now-self.scan_received <= 0.35
-                   and not self.forward_scan_invalid())
-        odom_ok = (odom is not None and odom[2] is not None
-                   and odom[1] > self.motion_requested_at
-                   and 0.0 <= now-odom[1] <= 0.35)
-        if not scan_ok or not odom_ok:
+        if now - self.motion_requested_at >= 4.0:
+            self.finish(False, 'S1 Forward timed out; continue after stop')
+            return
+        if (odom is None or odom[2] is None
+                or now-odom[1] > 0.7 or self.scan is None
+                or now-self.scan_received > 0.7):
             self.stop()
-            if self.motion_end is not None or now-self.motion_requested_at > 1.0:
-                fail('S1 Forward: fresh scan/encoder unavailable: '+self.forward_scan_reason())
+            if self.motion_end is not None or now-self.motion_requested_at > 1.5:
+                self.finish(False, 'S1 Forward: encoder or LiDAR unavailable')
+            return
+        # Require new samples after the request, but do not compare PC and Pi clocks.
+        if odom[1] <= self.motion_requested_at or self.scan_received <= self.motion_requested_at:
+            self.stop()
             return
         px, py, yaw, vx, vy, wz = odom[2]
-        if abs(wz) > 0.15 or abs(vy) > 0.02 or vx < -0.02:
-            fail('S1 Forward: base not moving straight')
-            return
         if self.motion_origin is None:
-            self.motion_origin = (np.array([px,py]), np.array([math.cos(yaw),math.sin(yaw)]))
+            self.motion_origin = (np.array([px, py]), np.array([math.cos(yaw), math.sin(yaw)]))
         origin, direction = self.motion_origin
-        delta = np.array([px,py])-origin
-        progress = float(np.dot(delta,direction))
+        progress = float(np.dot(np.array([px, py])-origin, direction))
         if progress >= self.S1_FORWARD_DISTANCE-self.FORWARD_DISTANCE_TOL:
-            self.finish(True, f'S1 Forward distance reached: {progress:.3f}m')
+            self.finish(True, f'S1 Forward complete: {progress:.3f}m')
             return
-        if self.motion_end is not None and now >= self.motion_end:
-            fail(f'S1 Forward time ended: {progress:.3f}m')
-            return
-        if self.motion_last is not None and now-self.motion_last > 0.35:
-            fail('S1 Forward command interrupted')
-            return
-        # Parking detected an actual obstacle: never blindly advance past it.
+        # A real Parking collision is not permission to enter the blind zone.
         if self._s1_prior_block:
-            fail('S1 Forward: obstacle previously detected during Parking')
+            self.finish(False, 'S1 Forward: previous Parking obstacle; continue after stop')
             return
-        x,y = self.scan
+        # Use measured finite returns, not missing-bin percentage or angle gaps.
+        # Reject a wholly unobserved front and explicit nonpositive returns.
+        if self._s1_front_invalid:
+            self.finish(False, 'S1 Forward: '+self._s1_front_reason)
+            return
+        x, y = self.scan
         strip = np.abs(y) <= 0.173
-        if np.any(strip & (x >= -0.217) & (x < 0.0)):
-            fail('S1 Forward: side/body obstacle')
-            return
+        calibrated, sensor, extent, clearance, delay, decel = self._forward_config
+        front = max(extent+clearance, max(self.scan_min,sensor)-0.024+clearance)
         ahead = strip & (x >= 0.0)
         nearest = float(np.min(x[ahead])) if np.any(ahead) else float('inf')
-        calibrated,sensor,extent,clearance,delay,decel = self._forward_config
-        front = max(extent+clearance, max(self.scan_min,sensor)-0.024+clearance)
-        # Keep a conservative distance bound for nearby obstacles, even when
-        # a subsequent scan loses them. No per-point matching or scan-time TF.
-        ns = Time.from_msg(self.scan_stamp).nanoseconds
-        if ns != self._s1_bound_scan:
-            if nearest <= front+0.15:
-                bound = nearest + progress
-                self._s1_obstacle_bound = min(self._s1_obstacle_bound,bound)
-            self._s1_bound_scan = ns
-        nearest = min(nearest,self._s1_obstacle_bound-max(progress,0.0))
-        available = nearest-front
-        # Include arrival age and margin for a control interval. No claim of
-        # calibrated latency; the old 0.4 s uncalibrated floor is retained.
-        reaction = max(0.4,delay+max(now-self.scan_received,now-odom[1]))
-        actual = max(math.hypot(vx,vy),self._forward_last_cmd)
-        if available <= 0.0 or self.stopping_distance(actual,reaction,decel)>available:
-            fail(f'S1 Forward: stop bound, obstacle={nearest:.3f}m floor={front:.3f}m')
-            return
-        remaining = max(0.0,self.S1_FORWARD_DISTANCE-progress)
-        speed = min(self.S1_FORWARD_SPEED,max(0.03,2.0*remaining),
-                    self.stopping_speed(available,reaction+0.20,decel))
-        if speed < 0.015:
-            fail('S1 Forward: insufficient clearance')
+        # A single scalar bound prevents advancing into a previously seen close
+        # object that vanishes below the sensor minimum; no KD-tree or TF matching.
+        if nearest <= front+0.15:
+            self._s1_obstacle_bound = min(self._s1_obstacle_bound, nearest+progress)
+        nearest = min(nearest, self._s1_obstacle_bound-max(progress,0.0))
+        v = self.S1_FORWARD_SPEED
+        # Final's straight-line swept footprint, with an additional stopping
+        # allowance based on measured speed and actual local receive age.
+        actual = max(v, math.hypot(vx,vy))
+        horizon = max(0.4, delay+max(now-self.scan_received,now-odom[1]))
+        stop = self.stopping_distance(actual,horizon,decel)
+        # Straight-line equivalent of Final's five sampled footprints.
+        # Extend the front rectangle by the stopping allowance.
+        if nearest <= front+max(v*0.4,stop) or np.any(strip & (x >= -0.217) & (x < 0.0)):
+            self.finish(False, 'S1 Forward: collision clearance reached; continue after stop')
             return
         cmd = Twist()
-        cmd.linear.x = float(speed)
+        cmd.linear.x = float(v)
         self.vel.publish(cmd)
-        self._forward_last_cmd = speed
         if self.motion_end is None:
-            self.motion_end = now + self.motion_duration
+            self.motion_end = now + 3.0
         self.motion_last = now
 
     def tick(self):

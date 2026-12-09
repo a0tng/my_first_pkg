@@ -87,23 +87,16 @@ class LlmCmd(Node):
             'keep_alive': '30m', 'options': {'temperature': 0.0},
         }
         plan = {}
-        exact = ''.join(text.lower().split()).rstrip('.!。')
-        scenario = ('room1' if exact in {
-            'room1', 'scenario1', '시나리오1', '시나리오1실행',
-            '시나리오1시작', '시나리오1실행해', '시나리오1시작해',
-        } else None)
-        if scenario == 'room1':
-            self.get_logger().info('Explicit scenario 1 command recognized')
-        if scenario is None:
-            try:
-                res = requests.post(OLLAMA_URL, json=payload, timeout=30)
-                res.raise_for_status()
-                parsed = json.loads(res.json()['response'])
-                if isinstance(parsed, dict):
-                    plan = parsed
-                    scenario = normalize_scenario(plan.get('scenario'))
-            except Exception as exc:
-                self.get_logger().warn(f'LLM failed: {exc}')
+        scenario = None
+        try:
+            res = requests.post(OLLAMA_URL, json=payload, timeout=30)
+            res.raise_for_status()
+            parsed = json.loads(res.json()['response'])
+            if isinstance(parsed, dict):
+                plan = parsed
+                scenario = normalize_scenario(plan.get('scenario'))
+        except Exception as exc:
+            self.get_logger().warn(f'LLM failed: {exc}')
         if scenario is None and fallback_room1(text):
             scenario = 'room1'
         if scenario not in ALLOWED:

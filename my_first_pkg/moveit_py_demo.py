@@ -111,8 +111,6 @@ def plan_exec(robot, comp, label, execute=True, attempts=1):
                 budget = max(8.0, 1.2 * duration + 0.5 + 5.0)
             else:
                 budget = 20.0  # e.g. non-joint-trajectory representation; still bounded
-            if budget > 90.0:
-                raise PlanningFailed('Trajectory exceeds scenario-1 execution budget; not executed')
             _S1_PROGRESS('executing', label, budget)
         ex = robot.execute(comp.planning_group_name, res.trajectory, blocking=True).status
     LOG.info(f'[{label}] plan=OK (try {k+1}/{attempts}, plan {t_plan:.2f}s, {n} pts) exec={ex if execute else "(계획만)"}')
@@ -601,9 +599,6 @@ class ManipulatorControl(Node):
         _S1_PROGRESS = report
         report('accepted', op, 8.0)
         try:
-            z_goal = z + (0.08 if op == 'pick_physical' else 0.18)
-            if definitely_outside_reach(x, y, z_goal):
-                raise PlanningFailed('Target outside conservative URDF reach bound')
             steps = ('1','2','3','4','5') if op == 'pick_physical' else ('6','7','8')
             for step in steps:
                 report('step', step, 8.0)

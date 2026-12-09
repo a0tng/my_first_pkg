@@ -636,33 +636,28 @@ class Core(Node):
         return None
 
     def wait_s1_stationary(self):
-        # Only after the parking controller has stopped. Use measured wheel
-        # velocity and two distinct new encoder samples, not ROS wall-clock age.
+        # Final issues a zero command. Confirm encoder stop, without TF, exact
+        # position differences, or source-clock timing comparisons.
         self.stop_parking()
         start = time.monotonic()
-        deadline = start+3.0
+        deadline = start+4.0
         last = -1
-        stable = None
-        while rclpy.ok() and time.monotonic()<deadline:
+        stable_since = None
+        while rclpy.ok() and time.monotonic() < deadline:
             sample = self._s1_encoder
             now = time.monotonic()
-            if sample is not None and sample[0]>last:
+            if sample is None or sample[2] is None or now-sample[1] > 0.7:
+                stable_since = None
+            elif sample[0] > last and sample[1] > start:
                 last = sample[0]
-                if sample[2] is not None and sample[1]>start and 0<=now-sample[1]<=0.35:
-                    x,y,vx,vy,wz = sample[2]
-                    if math.hypot(vx,vy)<=0.015 and abs(wz)<=0.05:
-                        if stable is None:
-                            stable=(sample[0],sample[1],x,y)
-                        elif (sample[0]-stable[0]>=100_000_000
-                              and sample[1]-stable[1]>=0.10
-                              and math.hypot(x-stable[2],y-stable[3])<=0.003):
-                            return True
-                    else:
-                        stable=None
+                _,_,vx,vy,wz = sample[2]
+                if math.hypot(vx,vy) <= 0.02 and abs(wz) <= 0.07:
+                    if stable_since is None:
+                        stable_since = sample[1]
+                    elif sample[1]-stable_since >= 0.15:
+                        return True
                 else:
-                    stable=None
-            if sample is None or now-sample[1]>0.35:
-                stable=None
+                    stable_since = None
             time.sleep(0.05)
         return False
 
@@ -1077,74 +1072,59 @@ class Core(Node):
             pass
 
     def manipulate_s1(self, command, object_name, marker_id):
+        # Final sequence: command once, wait for actual terminal completion.
+        # Preserve request ID to prevent mixing a previous motion's result.
         point = self.get_locked_object_s1(marker_id)
         if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
-            self.get_logger().warn(f'{command}: fresh object coordinate unavailable')
+            self.get_logger().warn(f'{command}: object coordinate unavailable')
             return False
-        # No automatic resend: duplicate arm execution would be unsafe.
-        if self.s1_command_pub.get_subscription_count() < 1:
-            raise RuntimeError('Scenario 1 manipulator server unavailable')
+        deadline = time.monotonic()+5.0
+        while rclpy.ok() and self.s1_command_pub.get_subscription_count()<1:
+            if time.monotonic() >= deadline:
+                self.get_logger().warn('S1 arm server unavailable; no command sent')
+                return False
+            time.sleep(0.1)
+        if not rclpy.ok():
+            raise RuntimeError('ROS shutdown before arm command')
         while True:
             try:
                 self.s1_progress_queue.get_nowait()
             except queue.Empty:
                 break
         rid = uuid.uuid4().hex
-        now = time.monotonic()
-        hard_end = now + 180.0
-        deadline = now + 6.0
-        last_seq = 0
         self.s1_command_pub.publish(String(data=json.dumps(dict(
             id=rid, op=command, object=object_name,
             xyz=[point.x,point.y,point.z], issued_ns=self.get_clock().now().nanoseconds))))
-        while rclpy.ok():
-            remaining = min(deadline, hard_end) - time.monotonic()
-            if remaining <= 0:
-                break
+        deadline = time.monotonic()+180.0
+        while rclpy.ok() and time.monotonic()<deadline:
             try:
-                data = self.s1_progress_queue.get(timeout=min(remaining, 0.25))
+                data = self.s1_progress_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
-            if time.monotonic() > min(deadline, hard_end):
-                break
-            seq = data.get('seq')
-            if data.get('id') != rid or type(seq) is not int or seq <= last_seq:
+            if data.get('id') != rid:
                 continue
-            last_seq = seq
-            phase, label = data.get('phase'), data.get('label', '')
+            phase, label = data.get('phase'), data.get('label','')
             self.get_logger().info(f'[S1 arm] {phase}: {label}')
             if phase == 'done':
                 return True
             if phase == 'safe_failed':
                 return False
             if phase == 'fatal':
-                raise RuntimeError(f'Scenario 1 arm execution unsafe/unknown: {label}')
-            if phase not in ('accepted','planning','executing','step','recovery'):
-                continue
-            budget = data.get('budget')
-            if not isinstance(budget,(int,float)) or not math.isfinite(budget) or not 0.0 < budget <= 90.0:
-                raise RuntimeError('Invalid arm phase budget; base inhibited')
-            deadline = min(time.monotonic() + budget, hard_end)
-        # Existing outer exception latch blocks duplicate scenarios and base movement.
-        raise RuntimeError('Scenario 1 arm progress/termination unknown; base inhibited')
+                raise RuntimeError(f'S1 arm execution unsafe/unknown: {label}')
+            # Informational progress only: no per-stage timeout or budget gate.
+        raise RuntimeError('S1 arm termination unknown; base inhibited')
 
     def s1_approach(self, area, marker, command, object_name, record):
-        deadline = time.monotonic() + 5.0
-        while rclpy.ok() and self.s1_command_pub.get_subscription_count() < 1:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f'{area}: arm server unavailable; approach inhibited')
-            time.sleep(0.1)
         if not rclpy.ok():
             raise RuntimeError('ROS shutdown before approach')
         record(f'{area} Parking', self.park(marker, scenario1=True))
         point = self.get_locked_object_s1(marker)
         if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
-            self.stop_parking()
             if not self.wait_s1_stationary():
                 raise RuntimeError(f'{area}: base termination unknown')
             record(f'{area} Forward/arm: no valid target', False)
             return
-        # Partial safe travel is allowed; no second blind attempt.
+        # A failed Forward is a normal stage failure after confirmed stop.
         record(f'{area} Forward', self.safe_forward(scenario1=True))
         record(f'{area} {command}', self.manipulate_s1(command, object_name, marker))
 
