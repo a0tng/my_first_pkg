@@ -246,7 +246,7 @@ class ArUcoParking(Node):
         if self.scan_stamp is not None and ns <= Time.from_msg(self.scan_stamp).nanoseconds:
             return  # duplicates/out-of-order packets never replace newer observations
         rmin, rmax = float(msg.range_min), float(msg.range_max)
-        if not (math.isfinite(rmin) and math.isfinite(rmax) and 0.0 < rmin < rmax
+        if not (math.isfinite(rmin) and math.isfinite(rmax) and 0.0 <= rmin < rmax
                 and math.isfinite(msg.angle_min) and math.isfinite(msg.angle_increment)
                 and msg.angle_increment != 0.0):
             self.scan = None
