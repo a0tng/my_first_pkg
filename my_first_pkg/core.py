@@ -25,9 +25,6 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from rcl_interfaces.srv import SetParameters
 from rclpy.parameter import Parameter
-from geometry_msgs.msg import PoseWithCovarianceStamped
-from lifecycle_msgs.srv import GetState
-from rclpy.qos import (QoSProfile,ReliabilityPolicy,DurabilityPolicy)
 
 class Core(Node):
 
@@ -113,28 +110,6 @@ class Core(Node):
         # Nav2 Humble collision-checked BackUp action, separate from DWB.
         self.backup_nav_client = ActionClient(self, BackUp, '/backup')
 
-        self.amcl_state_client = self.create_client(
-            GetState, '/amcl/get_state'
-        )
-
-        self.bt_state_client = self.create_client(
-            GetState, '/bt_navigator/get_state'
-        )
-
-        self.amcl_pose_stamp = -1
-        self.initialized = False
-
-        self.amcl_pose_sub = self.create_subscription(
-            PoseWithCovarianceStamped,
-            '/amcl_pose',
-            self.amcl_pose_callback,
-            QoSProfile(
-                depth=1,
-                reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL
-            )
-        )
-
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(
             self.tf_buffer, self
@@ -201,139 +176,22 @@ class Core(Node):
 
         raise RuntimeError('ROS shutdown')
 
-    def wait_active(self, client, timeout=15.0):
+    def set_initial_pose(self):
+        if not self.initial_pose_client.wait_for_service(timeout_sec=10.0):
+            self.get_logger().error('Initial pose service unavailable!')
+            return False
 
-        deadline = time.monotonic() + timeout
+        future = self.initial_pose_client.call_async(Trigger.Request())
+        deadline = time.monotonic() + 15.0
 
-        while rclpy.ok() and time.monotonic() < deadline:
-
-            if client.wait_for_service(timeout_sec=0.5):
-
-                try:
-                    response = self.wait_future(
-                        client.call_async(GetState.Request()),
-                        1.0
-                    )
-
-                    if response.current_state.label == 'active':
-                        return True
-
-                except TimeoutError:
-                    pass
-
+        while not future.done():
+            if not rclpy.ok() or time.monotonic() >= deadline:
+                return False
             time.sleep(0.1)
 
-        return False
-
-
-    def set_initial_pose(self):
-
         try:
-
-            # 1. AMCL 준비 확인
-            if not self.wait_active(self.amcl_state_client):
-                raise RuntimeError('AMCL unavailable')
-
-            if not self.initialized:
-
-                if not self.initial_pose_client.wait_for_service(
-                    timeout_sec=5.0
-                ):
-                    raise RuntimeError('Initial pose service unavailable')
-
-                self.get_logger().info(
-                    'Setting initial pose...'
-                )
-
-                pose_received = False
-
-                # 초기 위치 메시지 전달 실패에 대비하여 최대 2회
-                # LLM을 다시 입력하는 것이 아니라 내부에서 처리한다.
-                for _ in range(2):
-
-                    previous_stamp = self.amcl_pose_stamp
-
-                    sent_stamp = (
-                        self.get_clock().now().nanoseconds
-                    )
-
-                    response = self.wait_future(
-                        self.initial_pose_client.call_async(
-                            Trigger.Request()
-                        ),
-                        5.0
-                    )
-
-                    if not response.success:
-                        continue
-
-                    deadline = time.monotonic() + 5.0
-
-                    while rclpy.ok() and time.monotonic() < deadline:
-
-                        if (
-                            self.amcl_pose_stamp > previous_stamp
-                            and self.amcl_pose_stamp >= sent_stamp - 1000000000
-                        ):
-                            pose_received = True
-                            break
-
-                        time.sleep(0.05)
-
-                    if pose_received:
-                        break
-
-                if not pose_received:
-                    raise RuntimeError('AMCL pose not received')
-
-            # 2. 실제 map -> base_link TF 확인
-            deadline = time.monotonic() + 5.0
-
-            while rclpy.ok() and time.monotonic() < deadline:
-
-                try:
-                    tf = self.tf_buffer.lookup_transform(
-                        'map',
-                        'base_link',
-                        Time()
-                    )
-
-                    age = (
-                        self.get_clock().now().nanoseconds
-                        - Time.from_msg(tf.header.stamp).nanoseconds
-                    ) / 1e9
-
-                    if -1.5 <= age <= 1.0:
-                        break
-
-                except TransformException:
-                    pass
-
-                time.sleep(0.05)
-
-            else:
-                raise RuntimeError('Localization TF unavailable')
-
-            # 3. Navigation 준비 확인
-            if not self.wait_active(self.bt_state_client):
-                raise RuntimeError('BT Navigator unavailable')
-
-            if not self.nav_client.wait_for_server(
-                timeout_sec=5.0
-            ):
-                raise RuntimeError('Navigation unavailable')
-
-            self.initialized = True
-
-            self.get_logger().info(
-                'Initial localization and Nav2 ready.'
-            )
-
-            return True
-
-        except Exception as e:
-
-            self.get_logger().error(str(e))
+            return future.result().success
+        except Exception:
             return False
 
 
@@ -355,13 +213,6 @@ class Core(Node):
         self.get_logger().info(
             f'Manipulator result: {msg.data}'
         )
-
-    def amcl_pose_callback(self, msg):
-
-        self.amcl_pose_stamp = Time.from_msg(
-            msg.header.stamp
-        ).nanoseconds
-
 
     def list_to_pose_stamped(self, pose_list: list, latest_tf=False) -> PoseStamped:
         pose_msg = PoseStamped()
@@ -554,7 +405,7 @@ class Core(Node):
         return True
 
     def navigate_step(self, pose_list, name, max_attempts=1, latest_tf=False):
-        if latest_tf and not self.nav_client.wait_for_server(timeout_sec=10.0):
+        if not self.nav_client.wait_for_server(timeout_sec=10.0):
             return False
         for attempt in range(1, max_attempts+1):
             if not rclpy.ok():
@@ -676,10 +527,10 @@ class Core(Node):
             except Exception as exc:
                 record('ArUco detector', False)
                 self.get_logger().warn(str(exc))
-        self.initialized = False
         if not self.set_initial_pose():
             self.scenario_running = False
             return
+        time.sleep(1.0)
         a_reached = record('Navigation A', self.navigate_step(a_pose, 'A', max_attempts=3, latest_tf=True))
         if a_reached:
             detector(True)
@@ -744,11 +595,12 @@ class Core(Node):
         if len(response.results) != 1 or not response.results[0].successful:
             raise RuntimeError('Target class setting failed')
 
-        self.initialized = False
         if not self.set_initial_pose():
             self.get_logger().warn('Scenario 2 initial pose failed')
             self.scenario_running = False
             return
+
+        time.sleep(1.0)
 
         try:
             if record('Navigation B', self.navigate_step(b_pose, 'B')):
