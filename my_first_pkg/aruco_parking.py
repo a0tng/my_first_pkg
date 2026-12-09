@@ -51,6 +51,7 @@ class ArUcoParking(Node):
     FORWARD_TIME = 2.0
     FORWARD_DISTANCE = 0.05
     S1_FORWARD_DISTANCE = 0.07
+    S1_FORWARD_SPEED = 0.05
     FORWARD_DISTANCE_TOL = 0.005
     FORWARD_ODOM_MAX_AGE = 0.5
 
@@ -149,6 +150,7 @@ class ArUcoParking(Node):
         self._scan_tree = None
         self._front_invalid = True
         self._s1_front_invalid = True
+        self._s1_front_reason = 'no scan'
         self._front_invalid_reason = 'no scan'
         self._side_mask_key = self._side_mask = None
         self._s1_forward = False
@@ -234,6 +236,32 @@ class ArUcoParking(Node):
 
     # ---------------- LiDAR ----------------
 
+    @staticmethod
+    def s1_scan_quality(ranges, valid, full_scan, front, swept, sin_a, cos_a, rmin):
+        if not full_scan:
+            return True, 'incomplete scan'
+        finite = np.isfinite(ranges)
+        # Zero/negative returns are not clearance; keep them fail-closed.
+        if np.any(front & (np.isneginf(ranges) | (finite & (ranges <= 0.0)))):
+            return True, 'zero/negative front return'
+        # Nominal LDS-02 minimum, not the driver's range_min=0 metadata.
+        if np.any(swept & finite & (ranges < max(rmin, 0.16))):
+            return True, 'under-range swept-front return'
+        # Actual finite points remain in the original collision point cloud.
+        # Positive infinity is not evidence of measured coverage here.
+        observed = swept & valid & (ranges > 0.0)
+        count = int(np.count_nonzero(swept))
+        if count == 0 or np.count_nonzero(observed) < 0.60 * count:
+            return True, 'insufficient swept-front coverage'
+        # Sort bearings to handle the zero/2pi wrap. Include sector edges.
+        bearings = np.arctan2(sin_a, cos_a)
+        sector = bearings[swept]
+        seen = np.sort(bearings[observed])
+        gaps = np.diff(np.concatenate(([np.min(sector)], seen, [np.max(sector)])))
+        if np.any(gaps > math.radians(15.0)):
+            return True, 'large swept-front observation gap'
+        return False, 'valid with bounded missing bins'
+
     def scan_callback(self, msg):
         if (msg.header.frame_id.lstrip('/') != 'base_scan'
                 or (not self.s1_parking_clock() and not self.fresh(msg.header.stamp))):
@@ -281,7 +309,12 @@ class ArUcoParking(Node):
                                        <= (0.173 + 0.03) * self._cos)
             self._side_mask_key = key
         too_near = np.isneginf(ranges) | (np.isfinite(ranges) & (ranges < rmin))
-        self._s1_front_invalid = (not full_scan or bool(np.any(bad & (too_near | self._side_mask))))
+        # LDS-02 fills unsampled angular bins with NaN. Do not reject
+        # an entire scenario-1 Forward scan for isolated missing bins.
+        # Keep actual short returns, incomplete scans and large blind sectors blocked.
+        self._s1_front_invalid, self._s1_front_reason = self.s1_scan_quality(
+            ranges, valid, full_scan, front, self._side_mask,
+            self._sin, self._cos, rmin)
         self._front_invalid_reason = ('incomplete scan' if not full_scan else
             'under-range return' if np.any(bad & too_near) else
             'unknown swept-front ray' if np.any(bad & self._side_mask) else
@@ -401,7 +434,7 @@ class ArUcoParking(Node):
             return False
 
         if self.forward_scan_invalid():
-            return blocked('Forward: invalid frontal LiDAR rays: ' + self._front_invalid_reason)
+            return blocked('Forward: invalid frontal LiDAR rays: ' + self.forward_scan_reason())
         odom = self._forward_odom
         now_ns = self.get_clock().now().nanoseconds
         if (odom is None or not 0 <= now_ns - odom[0] <= 500_000_000
@@ -654,8 +687,13 @@ class ArUcoParking(Node):
         response = self.start_motion(request, response)
         if response.success:
             self._s1_forward = True
+            self.motion_speed = self.S1_FORWARD_SPEED
             self._s1_ignore_lateral = bool(self.get_parameter('forward_ignore_lateral_unknown').value)
         return response
+
+    def forward_scan_reason(self):
+        return (self._s1_front_reason if self._s1_forward and self._s1_ignore_lateral
+                else self._front_invalid_reason)
 
     def forward_scan_invalid(self):
         return (self._s1_front_invalid if self._s1_forward and self._s1_ignore_lateral
@@ -1078,7 +1116,7 @@ class ArUcoParking(Node):
                 if not ready:
                     self.stop()
                     if now - self.motion_requested_at > 0.7:
-                        self.finish(False, 'Fresh valid LiDAR/scan-time TF unavailable: ' + self._front_invalid_reason)
+                        self.finish(False, 'Fresh valid LiDAR/scan-time TF unavailable: ' + self.forward_scan_reason())
                     return
 
             # Real and virtual Forward use measured displacement, max 2 s.
