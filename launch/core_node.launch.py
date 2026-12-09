@@ -163,17 +163,17 @@ def generate_launch_description():
 
     return LaunchDescription([
         marker_size_arg,
-        #ai_python_arg,
-        #scenario2_arg,
-        #virtual_calibrated_arg,
-        #virtual_plane_arg,
+        ai_python_arg,
+        scenario2_arg,
+        virtual_calibrated_arg,
+        virtual_plane_arg,
         launch_initial_pose,
         launch_aruco,
         launch_nav2,
         launch_manipulator,
         launch_llm,
-        #launch_yolo_sam,
-        #launch_virtual_marker,
+        launch_yolo_sam,
+        launch_virtual_marker,
         core_node,
         launch_rqt,
     ])

@@ -148,15 +148,33 @@ def gripper_open(ctx):
     robot, grip = ctx['robot'], ctx['grip']
     grip.set_start_state_to_current_state()
     grip.set_goal_state(configuration_name='open')
-    plan_exec(robot, grip, '5 gripper open')
+    plan_exec(robot, grip, 'gripper open', attempts=2)
     log_joints(robot, 'gripper open')
+
+def _wait_gripper_settled(robot, timeout=2.5, settle_time=0.4):
+    """그리퍼가 실제로 완전히 닫히거나 물체를 꽉 물고 멈출 때까지 대기한다."""
+    t0 = time.monotonic()
+    prev = current(robot, 'gripper')[0]
+    stable_since = None
+    while time.monotonic() - t0 < timeout:
+        time.sleep(0.05)
+        cur = current(robot, 'gripper')[0]
+        if abs(cur - prev) < 0.0004:
+            if stable_since is None:
+                stable_since = time.monotonic()
+            elif time.monotonic() - stable_since >= settle_time:
+                break
+        else:
+            stable_since = None
+            prev = cur
 
 def gripper_close(ctx):
     """5 그리퍼 close (SRDF named state, GripperCommand 액션)."""
     robot, grip = ctx['robot'], ctx['grip']
     grip.set_start_state_to_current_state()
     grip.set_goal_state(configuration_name='close')
-    plan_exec(robot, grip, '5 gripper close')
+    plan_exec(robot, grip, 'gripper close', attempts=2)
+    _wait_gripper_settled(robot, timeout=2.5, settle_time=0.4)
     log_joints(robot, 'gripper close')
 
 def approach1_pose(ctx):
