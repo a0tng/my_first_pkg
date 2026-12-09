@@ -9,7 +9,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from rclpy.qos import qos_profile_sensor_data
 
-from geometry_msgs.msg import Twist, TransformStamped
+from geometry_msgs.msg import Twist, TransformStamped, PointStamped
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Int32, Bool
@@ -666,7 +666,14 @@ class ArUcoParking(Node):
             self.motion_done.publish(Bool(data=ok))
 
     def select_s1(self, msg):
+        if msg.data == -1 or msg.data == 200:
+            self.select(msg, scenario1=True)
+            return
+        if self.mode != 'idle':
+            return
         self.select(msg, scenario1=True)
+        self._final_s1 = FinalS1Parking(self)
+        self._final_s1.marker_id_callback(msg)
 
     def select(self, msg, scenario1=False):
 
@@ -1219,6 +1226,9 @@ class ArUcoParking(Node):
         self.motion_last = now
 
     def tick(self):
+        final_s1 = getattr(self, "_final_s1", None)
+        if final_s1 is not None and final_s1.tick():
+            return
 
         now = time.monotonic()
 
@@ -1467,6 +1477,545 @@ class ArUcoParking(Node):
 
         if not self.safe_publish(v, w):
             self.finish(False, 'Parking blocked')
+
+
+class FinalS1Parking:
+    # Final source controller, adapted to existing ROS node interfaces.
+    PRE_PARKING_DISTANCE = 0.42
+    PARKING_DISTANCE = 0.20
+    PRE_POS_TOLERANCE = 0.035
+    PRE_YAW_TOLERANCE = 0.06  # ~3.4 deg
+    VISUAL_CENTER_TOLERANCE = 0.012  # 최종 정지 전 좌우 정밀 정렬 허용 [m] (1.2 cm)
+    VISUAL_RETRY_LATERAL = 0.030     # 이 이상 틀어져 가까이 오면 후진 재정렬 [m]
+    MAX_RETRY_COUNT = 2
+    SAMPLE_TARGET_COUNT = 7
+    SAMPLE_MIN_COUNT = 3
+    SAMPLE_TIMEOUT = 1.5
+    MAX_LINEAR_SPEED = 0.12
+    MAX_REVERSE_SPEED = 0.09
+    MIN_LINEAR_SPEED = 0.04
+    MAX_ANGULAR_SPEED = 0.45
+    BACKUP_SPEED = -0.07
+    SEARCH_ANGULAR_SPEED = 0.25
+    SEARCH_PATTERN = [
+        (0, 0.0, 0.7),     # 제자리 정지 확인
+        (1, 0.9, 0.7),     # 좌측 ~13도 회전 후 정지 확인
+        (1, 0.9, 0.7),     # 좌측 ~26도 회전 후 정지 확인
+        (-1, 2.7, 0.7),    # 우측 ~13도 위치로 이동 후 정지 확인
+        (-1, 0.9, 0.7),    # 우측 ~26도 위치로 이동 후 정지 확인
+    ]
+    TF_FRESH_LIMIT = 1.0
+    LIDAR_FRESH_LIMIT = 0.7
+
+    def __init__(self, parent):
+        from enum import Enum
+        self.parent = parent
+        self.tf_buffer = parent.tf
+        self.tf_broadcaster = parent.broadcaster
+        self.ParkingSequence = Enum('ParkingSequence',
+            'waiting search_marker sample_marker move_to_pre_goal align_to_marker visual_parking')
+        self.set_init(log=False)
+        self.last_lock_seen = None
+        self.pre_goal = None
+
+    def get_logger(self):
+        return self.parent.get_logger()
+
+    def get_clock(self):
+        return self.parent.get_clock()
+
+    def fn_stop(self):
+        self.parent.stop()
+
+    def safe_publish(self, v, w):
+        # No reverse approach or reverse retry. A blocked command stops, as in Final.
+        return self.parent.s1_final_collision_publish(v, w)
+
+    def get_robot_in_odom(self):
+        # Original Final TF -> odometry fallback, using existing measured odometry cache.
+        odom = self.parent._s1_encoder
+        if odom is None or odom[2] is None or time.monotonic()-odom[1] > 0.7:
+            return None, None
+        try:
+            tf_base = self.tf_buffer.lookup_transform('odom', 'base_link', Time())
+            if self.parent.s1_odom_fresh(tf_base.header.stamp, 1.0):
+                return self.unpack_tf(tf_base), tf_base.header.stamp
+        except Exception:
+            pass
+        px, py, yaw, _, _, _ = odom[2]
+        return ((np.array([px, py, 0.0]), Rotation.from_euler('z', yaw)),
+                Time(nanoseconds=odom[0]).to_msg())
+
+    def publish_object(self, stamp):
+        if self.locked_pos is None or self.locked_normal is None:
+            return
+        self.broadcast_locked_marker(stamp)
+        p = self.locked_pos.copy()
+        p[:2] -= self.parent.OBJECT_OFFSET * self.locked_normal
+        msg = TransformStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'odom'
+        msg.child_frame_id = f'locked_object_{self.target_marker_id}'
+        msg.transform.translation.x, msg.transform.translation.y, msg.transform.translation.z = map(float, p)
+        msg.transform.rotation.x, msg.transform.rotation.y, msg.transform.rotation.z, msg.transform.rotation.w = map(float, self.locked_rot.as_quat())
+        self.tf_broadcaster.sendTransform(msg)
+
+    def tick(self):
+        parent = self.parent
+        if self.marker_frame is None or parent.target != self.target_marker_id or not parent._s1_park:
+            return False
+        base, stamp = self.get_robot_in_odom()
+        active = parent.mode in ('search', 'park')
+        if base is None:
+            if active:
+                self.fn_stop()
+            return active or parent.mode == 'idle'
+        robot_pos, robot_rot = base
+        if self.locked_pos is not None:
+            # Keep object TF available for the existing Core/MoveIt interface.
+            if active:
+                self.last_lock_seen = time.monotonic()
+            if self.last_lock_seen is not None and time.monotonic()-self.last_lock_seen <= parent.LOCK_TIMEOUT:
+                self.publish_object(stamp)
+        if not active:
+            return parent.mode == 'idle'
+        seq = self.current_sequence
+        if seq == self.ParkingSequence.search_marker.value:
+            self.seq_search_marker()
+        elif seq == self.ParkingSequence.sample_marker.value:
+            self.seq_sample_marker(robot_pos)
+        elif seq == self.ParkingSequence.move_to_pre_goal.value:
+            parent.mode = 'park'
+            self.refine_locked_marker(robot_pos)
+            self.seq_move_to_pre_goal(robot_pos, robot_rot)
+        elif seq == self.ParkingSequence.align_to_marker.value:
+            parent.mode = 'park'
+            self.refine_locked_marker(robot_pos)
+            self.seq_align_to_marker(robot_pos, robot_rot)
+        elif seq == self.ParkingSequence.visual_parking.value:
+            parent.mode = 'park'
+            self.seq_visual_parking(robot_pos, robot_rot)
+        return True
+
+    @staticmethod
+    def unpack_tf(tf_msg):
+        p = tf_msg.transform.translation
+        q = tf_msg.transform.rotation
+        pos = np.array([p.x, p.y, p.z], dtype=float)
+        rot = Rotation.from_quat([q.x, q.y, q.z, q.w])
+        return pos, rot
+
+
+    def _record_and_check_marker_tf(self, raw_tf):
+        """PC-로봇 시계 오차와 무관하게 TF 타임스탬프 갱신 여부로 신선도를 판단한다."""
+        stamp_ns = Time.from_msg(raw_tf.header.stamp).nanoseconds
+        now_mono = time.monotonic()
+
+        if (
+            self.initial_stale_stamp_ns is not None
+            and stamp_ns == self.initial_stale_stamp_ns
+        ):
+            return False, stamp_ns
+
+        if stamp_ns != self.last_seen_tf_stamp_ns:
+            self.last_seen_tf_stamp_ns = stamp_ns
+            self.last_seen_tf_mono = now_mono
+            self.initial_stale_stamp_ns = None
+
+        if self.last_seen_tf_mono is None:
+            return False, stamp_ns
+
+        fresh = (now_mono - self.last_seen_tf_mono) <= self.TF_FRESH_LIMIT
+        return fresh, stamp_ns
+
+
+    def marker_id_callback(self, msg):
+        if msg.data == -1:
+            self.fn_stop()
+            if self.marker_frame is not None:
+                self.set_init()
+            return
+
+        if msg.data is not None:
+            self.fn_stop()
+            self.set_init(log=False)
+            self.target_marker_id = int(msg.data)
+            self.marker_frame = f'ar_marker_{self.target_marker_id}'
+            self.search_start_time = time.monotonic()
+            self.search_step_idx = 0
+            self.search_step_start = time.monotonic()
+
+            try:
+                old_tf = self.tf_buffer.lookup_transform(
+                    'odom', self.marker_frame, Time()
+                )
+                self.initial_stale_stamp_ns = Time.from_msg(
+                    old_tf.header.stamp
+                ).nanoseconds
+            except Exception:
+                self.initial_stale_stamp_ns = None
+
+            self.current_sequence = self.ParkingSequence.search_marker.value
+            self.get_logger().info(
+                f'Start hybrid parking sequence for {self.marker_frame}'
+            )
+
+
+    def get_fresh_marker_in_odom(self):
+        if self.marker_frame is None:
+            return None
+        try:
+            raw = self.tf_buffer.lookup_transform('odom', self.marker_frame, Time())
+        except Exception as e:
+            self.last_tf_error = str(e)
+            return None
+
+        self.last_tf_error = None
+        fresh, stamp_ns = self._record_and_check_marker_tf(raw)
+        if not fresh:
+            return None
+
+        pos, rot = self.unpack_tf(raw)
+        return pos, rot, stamp_ns
+
+
+    def get_fresh_marker_in_base(self):
+        if self.marker_frame is None:
+            return None
+        try:
+            raw = self.tf_buffer.lookup_transform('base_link', self.marker_frame, Time())
+        except Exception:
+            return None
+
+        fresh, stamp_ns = self._record_and_check_marker_tf(raw)
+        if not fresh:
+            return None
+
+        pos, rot = self.unpack_tf(raw)
+        return pos, rot, stamp_ns
+
+
+    def get_marker_3d_point(self):
+        if self.marker_frame is None:
+            return None
+
+        for frame_id in ('base_footprint', 'base_link'):
+            try:
+                trans = self.tf_buffer.lookup_transform(
+                    frame_id, self.marker_frame, Time()
+                )
+                pt = PointStamped()
+                pt.header.frame_id = frame_id
+                pt.header.stamp = self.get_clock().now().to_msg()
+                pt.point.x = trans.transform.translation.x
+                pt.point.y = trans.transform.translation.y
+                pt.point.z = trans.transform.translation.z
+                self.last_marker_point = pt
+                return pt
+            except Exception:
+                continue
+        return None
+
+
+    def broadcast_locked_marker(self, stamp):
+        if self.locked_pos is None or self.locked_rot is None:
+            return
+        out = TransformStamped()
+        out.header.stamp = stamp
+        out.header.frame_id = 'odom'
+        out.child_frame_id = f'locked_ar_marker_{self.target_marker_id}'
+        out.transform.translation.x = float(self.locked_pos[0])
+        out.transform.translation.y = float(self.locked_pos[1])
+        out.transform.translation.z = float(self.locked_pos[2])
+        q = self.locked_rot.as_quat()
+        out.transform.rotation.x = float(q[0])
+        out.transform.rotation.y = float(q[1])
+        out.transform.rotation.z = float(q[2])
+        out.transform.rotation.w = float(q[3])
+        self.tf_broadcaster.sendTransform(out)
+
+
+    @staticmethod
+    def extract_normal_xy(rot, marker_pos, robot_pos):
+        """회전 행렬의 +Z축에서 2D 법선을 직접 추출하고 로봇 쪽 방향을 선택한다."""
+        n = rot.apply([0.0, 0.0, 1.0])[:2]
+        length = float(np.linalg.norm(n))
+        if length < 0.2:
+            return None
+        n = n / length
+        if float(np.dot(robot_pos[:2] - marker_pos[:2], n)) < 0.0:
+            n = -n
+        return n
+
+
+    def refine_locked_marker(self, robot_pos):
+        """이동 중 신선한 마커가 보이면 위치(및 정면에 가까울 때 법선)를 부드럽게 보정한다."""
+        res = self.get_fresh_marker_in_odom()
+        if res is None:
+            return
+        pos, rot, stamp_ns = res
+        if stamp_ns <= self.last_sample_stamp_ns:
+            return
+        self.last_sample_stamp_ns = stamp_ns
+
+        if float(np.linalg.norm(pos - self.locked_pos)) <= 0.05:
+            self.locked_pos = 0.80 * self.locked_pos + 0.20 * pos
+
+            n_new = self.extract_normal_xy(rot, pos, robot_pos)
+            if n_new is not None:
+                view_vec = robot_pos[:2] - pos[:2]
+                v_norm = float(np.linalg.norm(view_vec))
+                if v_norm > 0.05 and float(np.dot(view_vec / v_norm, n_new)) > 0.7:
+                    if float(np.dot(n_new, self.locked_normal)) > 0.85:
+                        blended = 0.85 * self.locked_normal + 0.15 * n_new
+                        self.locked_normal = blended / float(np.linalg.norm(blended))
+
+        self.get_marker_3d_point()
+
+
+    def start_sampling(self):
+        self.fn_stop()
+        self.sample_start_time = time.monotonic()
+        self.sample_positions = []
+        self.sample_normals = []
+        self.sample_rots = []
+        self.last_sample_stamp_ns = 0
+        self.move_reverse = False
+        self.current_sequence = self.ParkingSequence.sample_marker.value
+
+
+    def seq_search_marker(self):
+        res = self.get_fresh_marker_in_odom()
+        if res is not None:
+            self.start_sampling()
+            self.get_logger().info('Marker found; sampling pose for stability')
+            return
+
+        if self.last_tf_error is not None:
+            self.get_logger().warn(
+                f'Waiting for {self.marker_frame} TF: {self.last_tf_error}',
+                throttle_duration_sec=2.0,
+            )
+        else:
+            self.get_logger().warn(
+                f'{self.marker_frame} TF exists but not updating yet',
+                throttle_duration_sec=2.0,
+            )
+
+        now = time.monotonic()
+        elapsed = now - self.search_step_start
+
+        if self.search_step_idx < len(self.SEARCH_PATTERN):
+            direction, turn_dur, pause_dur = self.SEARCH_PATTERN[self.search_step_idx]
+        else:
+            direction, turn_dur, pause_dur = (1, 1.0, 0.7)
+
+        if elapsed < turn_dur:
+            self.safe_publish(0.0, direction * self.SEARCH_ANGULAR_SPEED)
+        elif elapsed < turn_dur + pause_dur:
+            self.fn_stop()
+        else:
+            self.search_step_idx += 1
+            self.search_step_start = now
+            self.fn_stop()
+
+
+    def seq_sample_marker(self, robot_pos):
+        self.fn_stop()
+        res = self.get_fresh_marker_in_odom()
+        if res is not None:
+            pos, rot, stamp_ns = res
+            if stamp_ns > self.last_sample_stamp_ns:
+                n = self.extract_normal_xy(rot, pos, robot_pos)
+                if n is not None:
+                    self.last_sample_stamp_ns = stamp_ns
+                    self.sample_positions.append(pos)
+                    self.sample_normals.append(n)
+                    self.sample_rots.append(rot)
+                    self.get_marker_3d_point()
+
+        elapsed = time.monotonic() - self.sample_start_time
+        enough = len(self.sample_positions) >= self.SAMPLE_TARGET_COUNT
+        timed_out = (
+            elapsed >= self.SAMPLE_TIMEOUT
+            and len(self.sample_positions) >= self.SAMPLE_MIN_COUNT
+        )
+
+        if enough or timed_out:
+            p_med = np.median(np.array(self.sample_positions), axis=0)
+            n_med = np.median(np.array(self.sample_normals), axis=0)
+            n_norm = float(np.linalg.norm(n_med))
+            if n_norm < 1e-4:
+                n_med = self.sample_normals[-1]
+            else:
+                n_med = n_med / n_norm
+
+            self.locked_pos = p_med
+            self.locked_normal = n_med
+            self.locked_rot = self.sample_rots[len(self.sample_rots) // 2]
+
+            # Preserve the user's existing conditional, forward-only pre-approach.
+            base, _ = self.get_robot_in_odom()
+            if base is None:
+                self.parent.finish(False, 'Final Parking: odometry unavailable')
+                return
+            _, robot_rot = base
+            self.pre_goal = self.parent.s1_pre_candidate(
+                self.locked_pos, self.locked_normal, robot_pos, robot_rot, 90.0)
+            self.current_sequence = (self.ParkingSequence.move_to_pre_goal.value
+                                     if self.pre_goal is not None else
+                                     self.ParkingSequence.align_to_marker.value)
+            self.get_logger().info(f'Final marker locked: {len(self.sample_positions)} samples')
+        elif elapsed >= self.SAMPLE_TIMEOUT * 2.0:
+            self.parent.finish(False, 'Final Parking: sampling failed')
+
+    def seq_move_to_pre_goal(self, robot_pos, robot_rot):
+        pre_goal = self.pre_goal
+        rel = robot_rot.inv().apply(
+            [pre_goal[0] - robot_pos[0], pre_goal[1] - robot_pos[1], 0.0]
+        )
+        dist = float(np.hypot(rel[0], rel[1]))
+
+        if dist <= self.PRE_POS_TOLERANCE:
+            self.fn_stop()
+            self.move_reverse = False
+            self.get_logger().info('Reached pre-parking point; aligning to marker')
+            self.current_sequence = self.ParkingSequence.align_to_marker.value
+            return
+
+        heading = math.atan2(rel[1], rel[0])
+        w = float(
+            np.clip(1.2 * heading, -self.MAX_ANGULAR_SPEED, self.MAX_ANGULAR_SPEED)
+        )
+        if abs(heading) > 0.45:
+            v = 0.0
+        else:
+            v = float(
+                np.clip(0.8 * dist, self.MIN_LINEAR_SPEED, self.MAX_LINEAR_SPEED)
+            )
+            v *= max(0.0, math.cos(heading))
+
+        self.safe_publish(v, w)
+
+    def seq_align_to_marker(self, robot_pos, robot_rot):
+        """노이즈가 큰 법선 대신 실제 마커 중심(실시간 시각 우선, 폴백 odom)을 정면으로 조준한다."""
+        fresh = self.get_fresh_marker_in_base()
+        if fresh is not None:
+            pos_b, _, _ = fresh
+            yaw_error = math.atan2(float(pos_b[1]), float(pos_b[0]))
+        else:
+            rel_m = robot_rot.inv().apply(
+                [
+                    self.locked_pos[0] - robot_pos[0],
+                    self.locked_pos[1] - robot_pos[1],
+                    0.0,
+                ]
+            )
+            yaw_error = math.atan2(float(rel_m[1]), float(rel_m[0]))
+
+        if abs(yaw_error) <= self.PRE_YAW_TOLERANCE:
+            self.fn_stop()
+            self.visual_lost_since = None
+            self.get_logger().info('Aligned directly to marker; starting visual parking')
+            self.current_sequence = self.ParkingSequence.visual_parking.value
+            return
+
+        w = float(
+            np.clip(1.4 * yaw_error, -self.MAX_ANGULAR_SPEED, self.MAX_ANGULAR_SPEED)
+        )
+        self.safe_publish(0.0, w)
+
+
+    def seq_visual_parking(self, robot_pos, robot_rot):
+        fresh = self.get_fresh_marker_in_base()
+        is_fresh_visual = fresh is not None
+        if is_fresh_visual:
+            pos_b, _, _ = fresh
+            mx, my = float(pos_b[0]), float(pos_b[1])
+            self.visual_lost_since = None
+            self.get_marker_3d_point()
+        else:
+            rel_m = robot_rot.inv().apply(
+                [
+                    self.locked_pos[0] - robot_pos[0],
+                    self.locked_pos[1] - robot_pos[1],
+                    0.0,
+                ]
+            )
+            mx, my = float(rel_m[0]), float(rel_m[1])
+            if self.visual_lost_since is None:
+                self.visual_lost_since = time.monotonic()
+            elif time.monotonic() - self.visual_lost_since > 2.0:
+                self.get_logger().warn(
+                    'Marker not visible during visual_parking; using locked odom pose',
+                    throttle_duration_sec=2.0,
+                )
+
+        if not (math.isfinite(mx) and math.isfinite(my)) or mx <= 0.0:
+            self.parent.finish(False, "Final Parking: invalid marker position")
+            return
+
+        angle_err = math.atan2(my, mx)
+
+        # 0.20 m 도달 시에도 좌우 중심이 1.2 cm 이내로 들어올 때까지 제자리 미세 정렬 후 완료
+        if mx <= self.PARKING_DISTANCE:
+            if is_fresh_visual and abs(my) > self.VISUAL_CENTER_TOLERANCE:
+                w = float(np.clip(1.4 * angle_err, -0.35, 0.35))
+                self.safe_publish(0.0, w)
+                return
+
+            self.fn_stop()
+            self.parent.finish(True, f'Final Parking completed: x={mx:.3f}m, y={my:+.3f}m')
+            return
+
+        # 전진 중 각도 오차가 6도(0.10 rad) 이상이면 전진을 멈추고 먼저 중앙 정렬
+        w = float(np.clip(1.4 * angle_err, -0.40, 0.40))
+        if abs(angle_err) > 0.10:
+            v = 0.0
+        else:
+            rem = max(0.0, mx - self.PARKING_DISTANCE)
+            v = float(np.clip(0.55 * rem, self.MIN_LINEAR_SPEED, 0.09))
+            v *= max(0.0, math.cos(angle_err))
+
+        self.safe_publish(v, w)
+
+
+    def set_init(self, log=True):
+        if log:
+            self.get_logger().info('Initialize sequences')
+        self.target_marker_id = None
+        self.marker_frame = None
+        self.last_marker_point = None
+        self.search_start_time = 0.0
+        self.search_step_idx = 0
+        self.search_step_start = 0.0
+
+        self.initial_stale_stamp_ns = None
+        self.last_seen_tf_stamp_ns = None
+        self.last_seen_tf_mono = None
+        self.last_tf_error = None
+
+        self.sample_start_time = 0.0
+        self.sample_positions = []
+        self.sample_normals = []
+        self.sample_rots = []
+        self.last_sample_stamp_ns = 0
+
+        self.locked_pos = None
+        self.locked_normal = None
+        self.locked_rot = None
+        self.visual_lost_since = None
+
+        self.move_reverse = False
+        self.retry_count = 0
+        self.backup_start_x = 0.0
+        self.backup_start_y = 0.0
+
+        self.extra_start_x = None
+        self.extra_start_y = None
+
+        self.current_sequence = self.ParkingSequence.waiting.value
+
 
 
 def main(args=None):

@@ -779,9 +779,8 @@ class Core(Node):
         publisher = self.s1_target_marker_pub if scenario1 else self.target_marker_pub
         publisher.publish(Int32(data=marker_id))
 
-        # 실물: 정면 3초 + 제한 탐색 최대 12초 + Parking 15초 + 여유 2초
-        # Virtual Marker also uses the bounded search.
-        timeout = 32.0
+        # Final S1 Parking timeout; scenario 2 retains its original timeout.
+        timeout = 90.0 if scenario1 else 32.0
         if not self.parking_event.wait(timeout=timeout):
 
             self.stop_parking()
