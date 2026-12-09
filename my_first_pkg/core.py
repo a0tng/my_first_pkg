@@ -776,6 +776,14 @@ class Core(Node):
         self.parking_event.clear()
         self.parking_in_progress = True
 
+        if scenario1:
+            frame = f'locked_object_{marker_id}'
+            self._s1_lock_baseline = (marker_id, 0)
+            try:
+                old = self.tf_buffer.lookup_transform('odom', frame, Time())
+                self._s1_lock_baseline = (marker_id, Time.from_msg(old.header.stamp).nanoseconds)
+            except TransformException:
+                pass
         publisher = self.s1_target_marker_pub if scenario1 else self.target_marker_pub
         publisher.publish(Int32(data=marker_id))
 
@@ -797,21 +805,19 @@ class Core(Node):
         return self.parking_result
 
     def get_locked_object_s1(self, marker_id):
-        # Require a genuinely advancing TF after this request, not a comparison
-        # with the OMEN wall clock. Never re-stamp an old coordinate.
-        previous = None
         frame = f'locked_object_{marker_id}'
+        selected, baseline = getattr(self, '_s1_lock_baseline', (None, 0))
+        if selected != marker_id:
+            return None
         deadline = time.monotonic() + 2.0
         while rclpy.ok() and time.monotonic() < deadline:
             try:
-                tf = self.tf_buffer.lookup_transform('base_footprint', frame, Time())
-                ns = Time.from_msg(tf.header.stamp).nanoseconds
-                point = tf.transform.translation
-                if ns > 0 and all(math.isfinite(v) for v in (point.x, point.y, point.z)):
-                    if previous is not None and ns > previous:
+                locked = self.tf_buffer.lookup_transform('odom', frame, Time())
+                if Time.from_msg(locked.header.stamp).nanoseconds > baseline:
+                    tf = self.tf_buffer.lookup_transform('base_footprint', frame, Time())
+                    point = tf.transform.translation
+                    if all(math.isfinite(v) for v in (point.x, point.y, point.z)):
                         return point
-                    if previous is None:
-                        previous = ns
             except TransformException:
                 pass
             time.sleep(0.05)
@@ -1113,9 +1119,8 @@ class Core(Node):
     def s1_approach(self, area, marker, command, object_name, record):
         if not rclpy.ok():
             raise RuntimeError('ROS shutdown before approach')
-        record(f'{area} Parking', self.park(marker, scenario1=True))
-        point = self.get_locked_object_s1(marker)
-        if point is None or not all(math.isfinite(v) for v in (point.x,point.y,point.z)):
+        parked = record(f'{area} Parking', self.park(marker, scenario1=True))
+        if not parked and self.get_locked_object_s1(marker) is None:
             if not self.wait_s1_stationary():
                 raise RuntimeError(f'{area}: base termination unknown')
             record(f'{area} Forward/arm: no valid target', False)

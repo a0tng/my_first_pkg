@@ -1,3 +1,5 @@
+import time
+
 import cv2
 from cv_bridge import CvBridge
 from geometry_msgs.msg import TransformStamped, PointStamped
@@ -69,6 +71,27 @@ class ArUcoTracker(Node):
         self.bridge = CvBridge()
         self.br = TransformBroadcaster(self)
 
+        self.final_s1_tracking = False
+        self.final_prev_normals = {}
+        if hasattr(cv2.aruco, 'DetectorParameters_create'):
+            self.final_ar_param = cv2.aruco.DetectorParameters_create()
+        else:
+            self.final_ar_param = cv2.aruco.DetectorParameters()
+        # 소형(2.5cm) + 대각선 인식률과 통합 런치 CPU 부하 균형 튜닝
+        self.final_ar_param.minMarkerPerimeterRate = 0.015
+        self.final_ar_param.polygonalApproxAccuracyRate = 0.05
+        self.final_ar_param.adaptiveThreshWinSizeMin = 3
+        self.final_ar_param.adaptiveThreshWinSizeMax = 21
+        self.final_ar_param.adaptiveThreshWinSizeStep = 6
+        self.final_ar_param.adaptiveThreshConstant = 7
+        self.final_ar_param.perspectiveRemovePixelPerCell = 8
+        self.final_ar_param.perspectiveRemoveIgnoredMarginPerCell = 0.2
+        self.final_ar_param.maxErroneousBitsInBorderRate = 0.45
+        self.final_ar_param.errorCorrectionRate = 0.8
+        self.final_ar_param.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.final_ar_param.cornerRefinementWinSize = 5
+        self.final_ar_param.cornerRefinementMaxIterations = 30
+
         self.target_marker_id = None
         self.target_marker_sub = self.create_subscription(
             Int32,
@@ -76,7 +99,7 @@ class ArUcoTracker(Node):
             self.target_marker_callback,
             10
         )
-        self.create_subscription(Int32, '/scenario1/target_marker_id', self.target_marker_callback, 10)
+        self.create_subscription(Int32, '/scenario1/target_marker_id', self.target_marker_s1_callback, 10)
         self.visible_markers_pub = self.create_publisher(
             Int32MultiArray,
             '/aruco/visible_markers',
@@ -88,7 +111,13 @@ class ArUcoTracker(Node):
             10
         )
 
+    def target_marker_s1_callback(self, msg: Int32):
+        self.target_marker_callback(msg)
+        self.final_s1_tracking = msg.data >= 0 and msg.data != 200
+        self.final_prev_normals.clear()
+
     def target_marker_callback(self, msg: Int32):
+        self.final_s1_tracking = False
         self.target_marker_id = msg.data
         self.miss_count = 0
         self.get_logger().info(f'Target marker ID selected: {self.target_marker_id}')
@@ -218,6 +247,8 @@ class ArUcoTracker(Node):
         return None
 
     def tracking_markers(self, cv_gray, stamp):
+        if self.final_s1_tracking:
+            return self.tracking_markers_final_s1(cv_gray, stamp)
         corners, marker_ids, _ = cv2.aruco.detectMarkers(
             cv_gray, self.marker_dict, parameters=self.ar_param
         )
@@ -288,6 +319,100 @@ class ArUcoTracker(Node):
                 point_msg.point.y = float(t_corrected[1])
                 point_msg.point.z = float(t_corrected[2])
                 self.target_position_pub.publish(point_msg)
+
+
+    def estimate_pose_final_s1(self, corner, marker_id: int):
+        """IPPE_SQUARE로 두 평면 해를 비교해 대각선 yaw 반전을 억제한다."""
+        img_pts = corner.reshape(4, 2).astype(np.float32)
+
+        if hasattr(cv2, 'solvePnPGeneric') and hasattr(cv2, 'SOLVEPNP_IPPE_SQUARE'):
+            retval, rvecs, tvecs, reproj_errs = cv2.solvePnPGeneric(
+                self.obj_points,
+                img_pts,
+                self.intrinsic_mat,
+                self.distortion,
+                flags=cv2.SOLVEPNP_IPPE_SQUARE,
+            )
+            if retval > 0 and len(rvecs) > 0:
+                now = time.monotonic()
+                prev = self.final_prev_normals.get(marker_id)
+                prev_normal = prev[0] if (prev is not None and now - prev[1] < 0.6) else None
+
+                candidates = []
+                for idx in range(len(rvecs)):
+                    rvec = rvecs[idx].reshape(3)
+                    tvec = tvecs[idx].reshape(3)
+                    err = float(reproj_errs[idx][0]) if reproj_errs is not None else 0.0
+                    if tvec[2] <= 0.0:
+                        continue
+                    R_m, _ = cv2.Rodrigues(rvec)
+                    normal_opt = R_m[:, 2]
+                    if normal_opt[2] >= 0.0:
+                        continue
+                    candidates.append((rvec, tvec, R_m, normal_opt, err))
+
+                if candidates:
+                    if len(candidates) == 1:
+                        best = candidates[0]
+                    else:
+                        c0, c1 = candidates[0], candidates[1]
+                        if (
+                            prev_normal is not None
+                            and c1[4] <= c0[4] * 1.5
+                            and float(np.dot(c1[3], prev_normal))
+                            > float(np.dot(c0[3], prev_normal)) + 0.15
+                        ):
+                            best = c1
+                        else:
+                            best = c0
+
+                    self.final_prev_normals[marker_id] = (best[3], now)
+                    return best[0], best[1]
+
+        rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
+            [corner], self.marker_size, self.intrinsic_mat, self.distortion
+        )
+        return rvecs[0][0], tvecs[0][0]
+
+    def tracking_markers_final_s1(self, cv_gray, stamp):
+        # Final detection and candidate selection; retain existing ROS outputs.
+        corners, marker_ids, _ = cv2.aruco.detectMarkers(
+            cv_gray, self.marker_dict, parameters=self.final_ar_param)
+        if marker_ids is None:
+            self.miss_count += 1
+            if self.miss_count % 2 == 0:
+                corners, marker_ids, _ = cv2.aruco.detectMarkers(
+                    self.clahe.apply(cv_gray), self.marker_dict,
+                    parameters=self.final_ar_param)
+        else:
+            self.miss_count = 0
+        ids = [] if marker_ids is None else [int(mid) for mid in marker_ids.flatten()]
+        self.visible_markers_pub.publish(Int32MultiArray(data=ids))
+        if marker_ids is None:
+            return
+        R_corr = Rotation.from_euler('xyz', [-np.pi/2, 0, -np.pi/2]).as_matrix()
+        for i, marker_id in enumerate(ids):
+            try:
+                rvec, tvec = self.estimate_pose_final_s1(corners[i], marker_id)
+                if not (np.all(np.isfinite(rvec)) and np.all(np.isfinite(tvec))) or tvec[2] <= 0:
+                    continue
+                R_marker, _ = cv2.Rodrigues(rvec)
+                t = R_corr @ tvec
+                quat = Rotation.from_matrix(R_corr @ R_marker).as_quat()
+            except (cv2.error, ValueError, IndexError, TypeError):
+                continue
+            msg = TransformStamped()
+            msg.header.stamp = stamp
+            msg.header.frame_id = 'camera_rgb_frame'
+            msg.child_frame_id = f'ar_marker_{marker_id}'
+            msg.transform.translation.x, msg.transform.translation.y, msg.transform.translation.z = map(float, t)
+            msg.transform.rotation.x, msg.transform.rotation.y, msg.transform.rotation.z, msg.transform.rotation.w = map(float, quat)
+            self.br.sendTransform(msg)
+            if self.target_marker_id == marker_id:
+                point = PointStamped()
+                point.header = msg.header
+                point.point.x, point.point.y, point.point.z = map(float, t)
+                self.target_position_pub.publish(point)
 
 
 def main():

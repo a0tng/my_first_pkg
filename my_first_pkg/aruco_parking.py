@@ -1532,16 +1532,16 @@ class FinalS1Parking:
         return self.parent.s1_final_collision_publish(v, w)
 
     def get_robot_in_odom(self):
-        # Original Final TF -> odometry fallback, using existing measured odometry cache.
+        try:
+            tf_base = self.tf_buffer.lookup_transform('odom', 'base_link', Time())
+            pos, rot = self.unpack_tf(tf_base)
+            if np.all(np.isfinite(pos)):
+                return (pos, rot), tf_base.header.stamp
+        except (TransformException, ValueError):
+            pass
         odom = self.parent._s1_encoder
         if odom is None or odom[2] is None or time.monotonic()-odom[1] > 0.7:
             return None, None
-        try:
-            tf_base = self.tf_buffer.lookup_transform('odom', 'base_link', Time())
-            if self.parent.s1_odom_fresh(tf_base.header.stamp, 1.0):
-                return self.unpack_tf(tf_base), tf_base.header.stamp
-        except Exception:
-            pass
         px, py, yaw, _, _, _ = odom[2]
         return ((np.array([px, py, 0.0]), Rotation.from_euler('z', yaw)),
                 Time(nanoseconds=odom[0]).to_msg())
