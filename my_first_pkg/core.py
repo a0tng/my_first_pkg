@@ -263,42 +263,39 @@ class Core(Node):
 
         return False
 
-    def set_initial_pose_s1(self):
-        # Wait for actual lifecycle readiness before publishing initial pose.
-        # No cross-machine timestamp age requirement or repeated user command.
+     def set_initial_pose_s1(self):
         try:
-            self.get_logger().info('S1 waiting for AMCL and Nav2 readiness')
-            if not self.wait_active(self.amcl_state_client, timeout=25.0):
-                raise RuntimeError('AMCL unavailable')
-            if not self.wait_active(self.bt_state_client, timeout=25.0):
-                raise RuntimeError('BT navigator unavailable')
-            if not self.nav_client.wait_for_server(timeout_sec=10.0):
-                raise RuntimeError('Navigation action server unavailable')
             if not self.initialized:
-                if not self.initial_pose_client.wait_for_service(timeout_sec=10.0):
+                if not self.wait_active(
+                    self.amcl_state_client, timeout=25.0
+                ):
+                    raise RuntimeError('AMCL unavailable')
+
+                if not self.initial_pose_client.wait_for_service(
+                    timeout_sec=10.0
+                ):
                     raise RuntimeError('Initial pose service unavailable')
-                for attempt in range(2):
-                    response = self.wait_future(
-                        self.initial_pose_client.call_async(Trigger.Request()), 15.0)
-                    if not response.success:
-                        raise RuntimeError('Initial pose service rejected')
-                    time.sleep(1.0)
-                    deadline = time.monotonic() + 4.0
-                    while rclpy.ok() and time.monotonic() < deadline:
-                        try:
-                            tf = self.tf_buffer.lookup_transform('map', 'base_link', Time())
-                            p = tf.transform.translation
-                            if all(math.isfinite(v) for v in (p.x,p.y,p.z)):
-                                self.initialized = True
-                                self.get_logger().info('S1 initial pose acknowledged; Nav2 action ready')
-                                return True
-                        except TransformException:
-                            pass
-                        time.sleep(0.1)
-                    self.get_logger().warn('S1 map TF unavailable after initial pose; attempt %d/2' % (attempt+1))
-                raise RuntimeError('S1 map TF unavailable')
-            self.get_logger().info('S1 already initialized; Nav2 action ready')
-            return rclpy.ok()
+
+                response = self.wait_future(
+                    self.initial_pose_client.call_async(
+                        Trigger.Request()
+                    ), 15.0
+                )
+
+                if not response.success:
+                    return False
+
+                time.sleep(1.0)
+
+            if not self.nav_client.wait_for_server(
+                timeout_sec=30.0
+            ):
+                raise RuntimeError('Navigation unavailable')
+
+            self.initialized = True
+            self.get_logger().info('Initial pose set. Navigation ready.')
+            return True
+
         except Exception as exc:
             self.get_logger().error(str(exc))
             return False
